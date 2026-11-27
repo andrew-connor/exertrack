@@ -3,6 +3,7 @@ package com.exertrack.app.io
 import com.exertrack.app.data.Json
 import com.exertrack.app.data.LogEntry
 import com.exertrack.app.data.RowMedia
+import com.exertrack.app.data.SessionDetails
 import com.exertrack.app.data.Settings
 import com.exertrack.app.data.Workout
 import org.json.JSONArray
@@ -23,9 +24,10 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 /**
- * Whole-app backup: a zip holding `backup.json` (workouts, log and settings in one JSON
- * document) plus `media/<file>` for every photo or video an exercise references. The plain
- * JSON document on its own is the backup format of earlier versions and still restores.
+ * Whole-app backup: a zip holding `backup.json` (workouts, log, session details and settings in
+ * one JSON document) plus `media/<file>` for every photo or video an exercise references. The
+ * plain JSON document on its own is the backup format of earlier versions and still restores;
+ * backups from before session details existed simply have none.
  *
  * Only java.io and java.util.zip are used here so the format can be unit-tested on the JVM.
  */
@@ -42,9 +44,17 @@ object Backup {
         val zipped: Boolean = false,
         /** False for backups from before the home list kept the user's own order. */
         val manuallyOrdered: Boolean = true,
+        /** Timelines and exercise notes of logged sessions; empty for backups from before they existed. */
+        val details: List<SessionDetails> = emptyList(),
     )
 
-    fun toJson(workouts: List<Workout>, log: List<LogEntry>, settings: Settings, exportedAt: Long): String =
+    fun toJson(
+        workouts: List<Workout>,
+        log: List<LogEntry>,
+        settings: Settings,
+        exportedAt: Long,
+        details: List<SessionDetails> = emptyList(),
+    ): String =
         JSONObject()
             .put("app", "Exertrack")
             .put("schemaVersion", Json.SCHEMA_VERSION)
@@ -52,6 +62,7 @@ object Backup {
             .put("exportedAt", exportedAt)
             .put("workouts", JSONArray().apply { workouts.forEach { put(Json.workout(it)) } })
             .put("log", JSONArray().apply { log.forEach { put(Json.logEntry(it)) } })
+            .put("details", JSONArray().apply { details.forEach { put(Json.details(it)) } })
             .put("settings", Json.settings(settings))
             .toString(2)
 
@@ -62,9 +73,14 @@ object Backup {
         val workouts = o.getJSONArray("workouts").let { arr -> (0 until arr.length()).map { Json.workout(arr.getJSONObject(it)) } }
         val log = o.optJSONArray("log")?.let { arr -> (0 until arr.length()).map { Json.logEntry(arr.getJSONObject(it)) } } ?: emptyList()
         val settings = o.optJSONObject("settings")?.let { Json.settings(it) } ?: Settings()
+        // Older backups have no "details"; an entry that cannot be read is skipped so the rest still restore.
+        val details = Json.objects(o.optJSONArray("details")).mapNotNull { d ->
+            runCatching { Json.details(d) }.getOrNull()?.takeIf { it.sessionId.isNotEmpty() }
+        }
         return Data(
             workouts, log, settings, Json.longOrNull(o, "exportedAt"),
             manuallyOrdered = o.optInt("orderVersion", 0) >= Json.MANUAL_ORDER_VERSION,
+            details = details,
         )
     }
 
@@ -74,6 +90,7 @@ object Backup {
      * Write the zip backup to [out]: `backup.json` first, then every referenced media file and
      * its preview that exists under [mediaDir]. Media still pending a save is left out. The zip
      * is finished and flushed but [out] itself is left open for the caller to close.
+     * [details] (the logged sessions' timelines and exercise notes) go into `backup.json` beside the log.
      */
     fun writeZip(
         out: OutputStream,
@@ -82,10 +99,11 @@ object Backup {
         settings: Settings,
         exportedAt: Long,
         mediaDir: File,
+        details: List<SessionDetails> = emptyList(),
     ) {
         val zip = ZipOutputStream(BufferedOutputStream(out))
         zip.putNextEntry(ZipEntry(JSON_ENTRY))
-        zip.write(toJson(workouts, log, settings, exportedAt).toByteArray(StandardCharsets.UTF_8))
+        zip.write(toJson(workouts, log, settings, exportedAt, details).toByteArray(StandardCharsets.UTF_8))
         zip.closeEntry()
         val written = HashSet<String>()
         for (media in referencedMedia(workouts)) {

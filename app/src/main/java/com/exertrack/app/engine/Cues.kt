@@ -1,6 +1,8 @@
 package com.exertrack.app.engine
 
 import com.exertrack.app.data.LogEntry
+import com.exertrack.app.data.Segment
+import com.exertrack.app.data.SessionDetails
 
 enum class ChimeKind { DONE, GO, TICK, COMPLETE }
 
@@ -25,8 +27,17 @@ interface SessionStore {
     fun saveSnapshot(snapshot: SessionSnapshot?)
     /** Insert or update the log entry with the same id. */
     fun upsertLog(entry: LogEntry)
+    /** Delete the log entry and its session details. */
     fun deleteLog(entryId: String)
     fun findLog(entryId: String): LogEntry?
+    /** The session's timeline and exercise notes, or null when it has none. */
+    fun findDetails(sessionId: String): SessionDetails?
+    /**
+     * Replace the session's timeline with [segments], keeping its exercise notes (the notes are
+     * written by the UI through the store, never by the engine). [savedAt] is the wall time the
+     * open segments in [segments] are current as of.
+     */
+    fun saveTimeline(sessionId: String, segments: List<Segment>, savedAt: Long)
     /** Record that a workout was started. */
     fun touchWorkoutUsed(workoutId: String, at: Long)
 }

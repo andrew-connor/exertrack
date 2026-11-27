@@ -2,10 +2,16 @@ package com.exertrack.app.data
 
 import com.exertrack.app.engine.SessionSnapshot
 import com.exertrack.app.engine.SessionStore
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -22,12 +28,18 @@ class Repository(private val dir: File) : SessionStore {
     companion object {
         const val MAX_ROUNDS = 99
         const val MAX_LEAD_IN_SEC = 60
+        private val SAFE_ID = Regex("[A-Za-z0-9_-]{1,100}")
+
+        private fun sha1(text: String): String =
+            MessageDigest.getInstance("SHA-1").digest(text.toByteArray(StandardCharsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }
 
     private val workoutsFile = File(dir, "workouts.json")
     private val logFile = File(dir, "log.json")
     private val settingsFile = File(dir, "settings.json")
     private val sessionFile = File(dir, "session.json")
+    /** One `<sessionId>.json` per logged session: its timeline and exercise notes (see [SessionDetails]). */
+    private val detailsDir = File(dir, "details")
     /** Photos and videos attached to exercises; see [MediaFiles]. */
     val mediaDir = File(dir, "media")
 
@@ -45,12 +57,41 @@ class Repository(private val dir: File) : SessionStore {
 
     @Volatile private var snapshot: SessionSnapshot? = null
 
+    private val _details = MutableStateFlow<Map<String, SessionDetails>>(emptyMap())
+    /**
+     * Session details read or written in this process, by session id. Details are loaded on
+     * demand with [findDetails]; a session missing here may still have a file on disk.
+     */
+    val details: StateFlow<Map<String, SessionDetails>> = _details.asStateFlow()
+
+    /** Sessions whose details were deleted in this process, so a late read cannot bring them back. */
+    private val deletedDetails: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Sessions whose unreadable details file has already been copied aside in this process. */
+    private val copiedDetails: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Copies kept of data files that could not be read in full (names inside the app's files directory). */
+    @Volatile var unreadableCopies: List<String> = emptyList()
+        private set
+
     /** Read everything from disk. Call once at startup before anything else. Seeds the sample workout on first launch. */
     fun load(now: Long = System.currentTimeMillis()) {
         dir.mkdirs()
-        _settings.value = readText(settingsFile)?.let { runCatching { Json.parseSettingsDocument(it) }.getOrNull() } ?: Settings()
-        _log.value = readText(logFile)?.let { runCatching { Json.parseLogDocument(it) }.getOrNull() }?.sortedByDescending { it.startedAt } ?: emptyList()
-        val loaded = readText(workoutsFile)?.let { runCatching { Json.parseWorkoutsFile(it) }.getOrNull() }
+        // A file that cannot be read in full is copied aside before anything is written over it,
+        // so no history is ever lost to a damaged or unexpected file.
+        val settingsText = readText(settingsFile)
+        val settingsParsed = settingsText?.let { runCatching { Json.parseSettingsDocument(it) }.getOrNull() }
+        if (settingsText != null && settingsParsed == null) keepUnreadableCopy(settingsFile, now)
+        _settings.value = settingsParsed ?: Settings()
+
+        val logText = readText(logFile)
+        val logParsed = logText?.let { runCatching { Json.parseLogFile(it) }.getOrNull() }
+        if (logText != null && logParsed?.complete != true) keepUnreadableCopy(logFile, now)
+        _log.value = logParsed?.entries?.sortedByDescending { it.startedAt } ?: emptyList()
+
+        val workoutsText = readText(workoutsFile)
+        val loaded = workoutsText?.let { runCatching { Json.parseWorkoutsFile(it) }.getOrNull() }
+        if (workoutsText != null && loaded?.complete != true) keepUnreadableCopy(workoutsFile, now)
         if (loaded == null) {
             _workouts.value = listOf(SampleWorkout.create(now))
             persistWorkouts()
@@ -213,9 +254,82 @@ class Repository(private val dir: File) : SessionStore {
     override fun deleteLog(entryId: String) {
         _log.update { list -> list.filterNot { it.id == entryId } }
         persistLog()
+        deleteDetails(entryId)
     }
 
     override fun findLog(entryId: String): LogEntry? = _log.value.firstOrNull { it.id == entryId }
+
+    // ---- session details ----
+
+    /**
+     * The session's details, from memory or else from its file (which is then kept in memory).
+     * Safe to call from any thread; reading a file is quick but best done off the main thread.
+     */
+    override fun findDetails(sessionId: String): SessionDetails? {
+        _details.value[sessionId]?.let { return it }
+        val loaded = readDetailsFile(sessionId) ?: return null
+        _details.update { map -> if (sessionId in map || sessionId in deletedDetails) map else map + (sessionId to loaded) }
+        return _details.value[sessionId]
+    }
+
+    /** Like [findDetails] but without keeping a file's contents in memory (exports and backups of many sessions). */
+    fun readDetails(sessionId: String): SessionDetails? = _details.value[sessionId] ?: readDetailsFile(sessionId)
+
+    override fun saveTimeline(sessionId: String, segments: List<Segment>, savedAt: Long) {
+        val base = findDetails(sessionId)
+        deletedDetails.remove(sessionId)
+        val updated = _details.updateAndGet { map ->
+            val current = map[sessionId] ?: base ?: SessionDetails(sessionId)
+            map + (sessionId to current.copy(segments = segments, savedAt = savedAt))
+        }
+        persistDetails(updated.getValue(sessionId))
+    }
+
+    /** Set (or with blank [text], remove) the session note on one exercise in one round. */
+    fun updateStepNote(sessionId: String, ref: StepRef, text: String, now: Long = System.currentTimeMillis()) {
+        val base = findDetails(sessionId)
+        deletedDetails.remove(sessionId)
+        val trimmed = text.trim()
+        val updated = _details.updateAndGet { map ->
+            val current = map[sessionId] ?: base ?: SessionDetails(sessionId)
+            val others = current.notes.filterNot { it.ref.key == ref.key }
+            val notes = if (trimmed.isEmpty()) others else others + StepNote(ref, trimmed, now)
+            map + (sessionId to current.copy(notes = notes))
+        }
+        persistDetails(updated.getValue(sessionId))
+    }
+
+    private fun deleteDetails(sessionId: String) {
+        deletedDetails.add(sessionId)
+        _details.update { it - sessionId }
+        val file = detailsFile(sessionId)
+        enqueue { file.delete() }
+    }
+
+    private fun persistDetails(d: SessionDetails) {
+        val text = Json.detailsDocument(d)
+        val file = detailsFile(d.sessionId)
+        enqueue { writeAtomic(file, text) }
+    }
+
+    private fun readDetailsFile(sessionId: String): SessionDetails? {
+        if (sessionId in deletedDetails) return null
+        val file = detailsFile(sessionId)
+        val text = readText(file) ?: return null
+        val parsed = runCatching { Json.parseDetailsDocument(text) }.getOrNull()
+        if (parsed == null) {
+            // Never let a later save replace a file that could not be read: copy it aside once.
+            if (copiedDetails.add(sessionId)) enqueue { keepUnreadableCopy(file, System.currentTimeMillis()) }
+            return null
+        }
+        return parsed.copy(sessionId = sessionId)
+    }
+
+    /** Session ids are UUIDs; anything else (say, from a hand-edited backup) is hashed into a safe file name. */
+    private fun detailsFile(sessionId: String): File {
+        val name = if (SAFE_ID.matches(sessionId)) sessionId else "h" + sha1(sessionId)
+        return File(detailsDir, "$name.json")
+    }
 
     override fun touchWorkoutUsed(workoutId: String, at: Long) {
         _workouts.update { list -> list.map { if (it.id == workoutId) it.copy(lastUsedAt = at) else it } }
@@ -243,7 +357,13 @@ class Repository(private val dir: File) : SessionStore {
      * ([manuallyOrdered] false) is put in the order its home screen used to show, most recently
      * used first, instead of its file order.
      */
-    fun replaceAll(workouts: List<Workout>, log: List<LogEntry>, settings: Settings, manuallyOrdered: Boolean = true) {
+    fun replaceAll(
+        workouts: List<Workout>,
+        log: List<LogEntry>,
+        settings: Settings,
+        manuallyOrdered: Boolean = true,
+        details: List<SessionDetails> = emptyList(),
+    ) {
         val ordered = if (manuallyOrdered) workouts else workouts.sortedWith(
             compareByDescending<Workout> { it.lastUsedAt ?: Long.MIN_VALUE }
                 .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name },
@@ -255,7 +375,27 @@ class Repository(private val dir: File) : SessionStore {
         persistLog()
         val text = Json.settingsDocument(settings)
         enqueue { writeAtomic(settingsFile, text) }
+        replaceDetails(log.map { it.id }.toSet(), details)
         sweepMedia()
+    }
+
+    /**
+     * After a restore: write the backup's session details, keep the details already on this
+     * phone for restored sessions the backup has none for (backups from before timelines), and
+     * delete details of sessions that are no longer in the log.
+     */
+    private fun replaceDetails(logIds: Set<String>, incoming: List<SessionDetails>) {
+        val provided = incoming.filter { it.sessionId in logIds }.associateBy { it.sessionId }
+        deletedDetails.removeAll(logIds)
+        // Details not in memory stay in their files and load on demand.
+        _details.update { map -> map.filterKeys { it in logIds && it !in provided } + provided }
+        provided.values.forEach { persistDetails(it) }
+        val keepNames = logIds.map { detailsFile(it).name }.toSet()
+        enqueue {
+            detailsDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.endsWith(".json") && !f.name.contains(".unreadable-") && f.name !in keepNames) f.delete()
+            }
+        }
     }
 
     /** Block until every queued write has completed (tests, and before sharing a backup). */
@@ -278,6 +418,17 @@ class Repository(private val dir: File) : SessionStore {
     private fun enqueue(block: () -> Unit) {
         writer.execute {
             try { block() } catch (e: Exception) { android.util.Log.e("Exertrack", "write failed", e) }
+        }
+    }
+
+    /** Copy [file] to `<name>.unreadable-<time>.<ext>` beside it. */
+    private fun keepUnreadableCopy(file: File, now: Long) {
+        runCatching {
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(now))
+            val copy = File(file.parentFile, "${file.nameWithoutExtension}.unreadable-$stamp.${file.extension}")
+            Files.copy(file.toPath(), copy.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            unreadableCopies = unreadableCopies + copy.name
+            runCatching { android.util.Log.w("Exertrack", "could not read all of ${file.name}; kept a copy as ${copy.name}") }
         }
     }
 

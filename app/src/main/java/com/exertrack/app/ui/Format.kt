@@ -1,5 +1,7 @@
 package com.exertrack.app.ui
 
+import com.exertrack.app.data.LogEntry
+import com.exertrack.app.data.StepRef
 import com.exertrack.app.engine.SessionState
 import java.time.Instant
 import java.time.ZoneId
@@ -23,6 +25,27 @@ object Format {
 
     /** Count-up display: rounds down. */
     fun elapsed(ms: Long): String = clock((ms.coerceAtLeast(0) / 1000).toInt())
+
+    /** "m:ss" (or "h:mm:ss") of milliseconds, to the nearest second. */
+    fun clockMs(ms: Long): String = clock(((ms.coerceAtLeast(0) + 500) / 1000).toInt())
+
+    /**
+     * Length of one stretch of a session's timeline, to the nearest second: "45 s" under a
+     * minute, otherwise "1:30" (or "1:02:03").
+     */
+    fun span(ms: Long): String {
+        val s = ((ms.coerceAtLeast(0) + 500) / 1000).toInt()
+        return if (s < 60) "$s s" else clock(s)
+    }
+
+    /** Time a logged session ran with pauses left out, as "m:ss" (or "h:mm:ss"). */
+    fun active(entry: LogEntry): String = clock(entry.elapsedSec - entry.pausedSec)
+
+    /** "Round 2 · 3. Squats", or "3. Squats" when the workout has a single round. */
+    fun stepLabel(ref: StepRef, rounds: Int): String {
+        val name = "${ref.rowNumber}. ${ref.rowName}"
+        return if (rounds > 1) "Round ${ref.round} · $name" else name
+    }
 
     /** "45 s", "24 min", "1 h 05 min" for estimates and cards. */
     fun shortDuration(totalSec: Int): String {

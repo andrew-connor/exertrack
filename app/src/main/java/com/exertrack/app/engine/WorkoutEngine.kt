@@ -2,8 +2,11 @@ package com.exertrack.app.engine
 
 import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.LogEntry
+import com.exertrack.app.data.SegmentEnd
+import com.exertrack.app.data.SegmentKind
 import com.exertrack.app.data.SessionStatus
 import com.exertrack.app.data.Settings
+import com.exertrack.app.data.StepRef
 import com.exertrack.app.data.Workout
 import com.exertrack.app.data.newId
 import kotlinx.coroutines.CoroutineScope
@@ -62,12 +65,22 @@ class WorkoutEngine(
     private var finishedEntry: LogEntry? = null
     private var tickerJob: Job? = null
 
+    // ---- timeline: every stretch of the session, saved beside the log entry ----
+    private val timeline = Timeline(clock)
+    /**
+     * Why the segment that is open now will end when the next transition happens. Set by every
+     * public entry point before it changes phase.
+     */
+    private var endCause = SegmentEnd.TIMER
+
     // ---- announcement hold: a countdown waits for its spoken announcement to finish ----
     private var holding = false
     private var holdToken = 0
     private var holdStartedAt = 0L
     /** The GO chime that marks the start of a held exercise, played when the hold is released. */
     private var pendingGoChime = false
+    /** How the current announcement ends when its hold is released (a tap or the timeout override "finished"). */
+    private var holdEndCause = SegmentEnd.SPOKEN
 
     private val rows: List<ExerciseRow> get() = workout?.rows ?: emptyList()
     private val totalSteps: Int get() = rows.size * (workout?.rounds ?: 1)
@@ -99,6 +112,7 @@ class WorkoutEngine(
         val old = this.workout
         this.workout = workout
         if (old == null || !isActive) { publish(); return }
+        endCause = SegmentEnd.EDITED
         if (rows.isEmpty()) { endSession(keepLog = false); return }
         if (stepIndex >= totalSteps) stepIndex = totalSteps - 1
         val now = clock.elapsedRealtime()
@@ -108,6 +122,7 @@ class WorkoutEngine(
                 val newDuration = row.durationSec?.takeIf { it > 0 }?.let { it * 1000L }
                 if (newDuration != phaseDurationMs) {
                     phaseDurationMs = newDuration
+                    timeline.plannedChanged(newDuration)
                     if (newDuration != null && newDuration - phaseElapsedMs(now) <= 0) {
                         completeStep()
                         return
@@ -121,17 +136,23 @@ class WorkoutEngine(
                 if (newRest == null) { enterWaiting(stepIndex); return }
                 if (newRest != phaseDurationMs) {
                     phaseDurationMs = newRest
+                    timeline.plannedChanged(newRest)
                     if (newRest - phaseElapsedMs(now) <= 0) { enterExercise(stepIndex, announce = true, auto = false); return }
                 }
             }
             Phase.LEAD_IN -> {
                 val newLead = workout.leadInSec.takeIf { it > 0 }?.let { it * 1000L }
                 if (newLead == null) { enterExercise(stepIndex, announce = false, auto = false); return }
-                phaseDurationMs = newLead
-                if (newLead - phaseElapsedMs(now) <= 0) { enterExercise(stepIndex, announce = false, auto = false); return }
+                if (newLead != phaseDurationMs) {
+                    phaseDurationMs = newLead
+                    timeline.plannedChanged(newLead)
+                    if (newLead - phaseElapsedMs(now) <= 0) { enterExercise(stepIndex, announce = false, auto = false); return }
+                }
             }
             else -> {}
         }
+        // The remaining time and the timeline's planned length may have changed: save them now.
+        writeSnapshot(force = true)
         ensureTicker()
         publish()
     }
@@ -142,6 +163,7 @@ class WorkoutEngine(
         if (now - lastAutoTransitionAt < DEBOUNCE_MS) return
         if (holding) {
             // Tapping during the announcement skips the rest of it and starts the clock now.
+            holdEndCause = SegmentEnd.TAP
             cues.stopSpeaking()
             releaseHold(holdToken)
             return
@@ -149,14 +171,23 @@ class WorkoutEngine(
         when (phase) {
             Phase.IDLE -> startSession(0)
             Phase.LEAD_IN, Phase.REST -> togglePause()
-            Phase.EXERCISE -> if (phaseDurationMs == null) completeStep() else togglePause()
-            Phase.WAITING -> enterLeadIn(stepIndex)
+            Phase.EXERCISE -> if (phaseDurationMs == null) {
+                endCause = SegmentEnd.DONE
+                completeStep()
+            } else {
+                togglePause()
+            }
+            Phase.WAITING -> {
+                endCause = SegmentEnd.TAP
+                enterLeadIn(stepIndex)
+            }
             Phase.FINISHED -> {}
         }
     }
 
     /** End the current exercise or rest now. */
     fun skip() {
+        endCause = SegmentEnd.SKIP
         when (phase) {
             Phase.LEAD_IN -> enterExercise(stepIndex, announce = false, auto = false)
             Phase.EXERCISE -> completeStep()
@@ -169,6 +200,7 @@ class WorkoutEngine(
     /** Go to the previous step's lead-in (or restart step 0). */
     fun back() {
         if (!isActive) return
+        endCause = SegmentEnd.BACK
         val target = (stepIndex - 1).coerceAtLeast(0)
         enterLeadIn(target)
     }
@@ -178,6 +210,7 @@ class WorkoutEngine(
         if (workout == null || rows.isEmpty()) return
         val target = step.coerceIn(0, totalSteps - 1)
         if (phase == Phase.FINISHED) return
+        endCause = SegmentEnd.JUMP
         if (phase == Phase.IDLE) startSession(target) else enterLeadIn(target)
     }
 
@@ -192,6 +225,7 @@ class WorkoutEngine(
         }
         paused = true
         pauseStartedAt = now
+        timeline.paused()
         cues.stopSpeaking()
         updateLog()
         writeSnapshot(force = true)
@@ -205,6 +239,7 @@ class WorkoutEngine(
         pauseStartedAt = null
         paused = false
         segmentStartedAt = now
+        timeline.resumed()
         // Do not replay the warning tick for the second already on screen; a fresh countdown
         // (setPhase) still starts from -1.
         lastTickSecond = phaseDurationMs?.let { ((it - phaseElapsedBeforeSegment + 999) / 1000).toInt() } ?: -1
@@ -227,8 +262,13 @@ class WorkoutEngine(
     fun endSession(keepLog: Boolean) {
         if (!isActive) return
         if (keepLog) {
+            endCause = SegmentEnd.ENDED
             finish(SessionStatus.STOPPED)
         } else {
+            // Drop any announcement hold first: stopping speech completes its callback at once,
+            // which must not release the hold (GO chime, a running clock) of a discarded session.
+            cancelHold()
+            pendingGoChime = false
             cues.stopSpeaking()
             logEntry?.let { store.deleteLog(it.id) }
             stopTicker()
@@ -289,6 +329,18 @@ class WorkoutEngine(
             paused = false
             segmentStartedAt = now
         }
+        // The timeline so far comes back from its file; the time the app was closed becomes an
+        // "App closed" segment and the interrupted phase continues in a new segment.
+        refAt(stepIndex)?.let { ref ->
+            val details = store.findDetails(snapshot.sessionId)
+            val savedAt = details?.savedAt?.takeIf { it > 0 } ?: snapshot.savedAtWall
+            timeline.restore(details?.segments ?: emptyList(), savedAt, stepIndex, ref)
+            timeline.phaseEntered(
+                segmentKind(phase), stepIndex, ref, phaseDurationMs, SegmentEnd.REOPENED,
+                offsetMs = phaseElapsedBeforeSegment,
+            )
+            if (paused) timeline.paused() else timeline.clockStarted()
+        }
         cues.prepare()
         updateLog()
         writeSnapshot(force = true)
@@ -305,10 +357,16 @@ class WorkoutEngine(
                     status = SessionStatus.INTERRUPTED,
                     finishedAt = snapshot.savedAtWall,
                     elapsedSec = ((snapshot.savedAtWall - entry.startedAt) / 1000).toInt().coerceAtLeast(0),
-                    pausedSec = (snapshot.pausedMs / 1000).toInt(),
+                    pausedSec = nearestSec(snapshot.pausedMs),
                     completedSteps = snapshot.completedSteps.size,
                 )
             )
+        }
+        store.findDetails(snapshot.sessionId)?.let { d ->
+            if (d.segments.any { it.endedAt == null }) {
+                val savedAt = d.savedAt.takeIf { it > 0 } ?: snapshot.savedAtWall
+                store.saveTimeline(snapshot.sessionId, Timeline.closeOpen(d.segments, savedAt), savedAt)
+            }
         }
         store.saveSnapshot(null)
         if (!isActive) { resetInternals(); publish() }
@@ -323,6 +381,7 @@ class WorkoutEngine(
         if (!isActive) return
         val now = clock.elapsedRealtime()
         if (holding && now - holdStartedAt >= ANNOUNCE_TIMEOUT_MS) {
+            holdEndCause = SegmentEnd.TIMEOUT
             cues.stopSpeaking()
             releaseHold(holdToken)
             return
@@ -331,6 +390,7 @@ class WorkoutEngine(
         if (running && duration != null) {
             val remaining = duration - phaseElapsedMs(now)
             if (remaining <= 0) {
+                endCause = SegmentEnd.TIMER
                 onCountdownEnded()
                 return
             }
@@ -341,7 +401,9 @@ class WorkoutEngine(
             }
             lastTickSecond = sec
         }
-        if (running) writeSnapshot(force = false)
+        // Also while paused: if the app is closed mid-pause, the pause keeps the length it had at
+        // the last save instead of being recorded as App closed from the moment it began.
+        if (running || paused) writeSnapshot(force = false)
         publish()
     }
 
@@ -443,6 +505,8 @@ class WorkoutEngine(
             paused = false
         }
         stopTicker()
+        timeline.ended(endCause)
+        sessionId?.let { store.saveTimeline(it, timeline.segments(), clock.wallTime()) }
         phase = Phase.FINISHED
         phaseDurationMs = null
         val wallNow = clock.wallTime()
@@ -450,7 +514,7 @@ class WorkoutEngine(
             status = status,
             finishedAt = wallNow,
             elapsedSec = totalElapsedSec(wallNow),
-            pausedSec = (pausedMsAccum / 1000).toInt(),
+            pausedSec = nearestSec(pausedMsAccum),
             completedSteps = completed.size,
             totalSteps = totalSteps,
         )
@@ -482,9 +546,12 @@ class WorkoutEngine(
         phaseElapsedBeforeSegment = 0L
         segmentStartedAt = now
         lastTickSecond = -1
+        refAt(step)?.let { timeline.phaseEntered(segmentKind(newPhase), step, it, durationMs, endCause) }
     }
 
     private fun afterTransition() {
+        // Without an announcement holding it, the new phase's clock is already running.
+        if (!holding) timeline.clockStarted()
         updateLog()
         writeSnapshot(force = true)
         ensureTicker()
@@ -511,6 +578,9 @@ class WorkoutEngine(
         holding = false
         holdToken++
         pendingGoChime = false
+        holdEndCause = SegmentEnd.SPOKEN
+        endCause = SegmentEnd.TIMER
+        timeline.reset()
     }
 
     // ---- announcement hold ----
@@ -528,8 +598,15 @@ class WorkoutEngine(
         holding = true
         holdStartedAt = clock.elapsedRealtime()
         pendingGoChime = goChimeOnRelease
+        holdEndCause = SegmentEnd.SPOKEN
         val token = ++holdToken
-        cues.speak(text, interrupt = true) { releaseHold(token) }
+        // Speech that cannot play (muted, engine unavailable) reports done before speak() returns:
+        // then nothing was announced, so no Announcement segment is recorded.
+        var returned = false
+        var doneAtOnce = false
+        cues.speak(text, interrupt = true) { if (returned) releaseHold(token) else doneAtOnce = true }
+        returned = true
+        if (doneAtOnce) releaseHold(token) else timeline.announceStarted()
     }
 
     /** Start the held clock. Ignored for a hold that was already released or superseded. */
@@ -538,10 +615,14 @@ class WorkoutEngine(
         holding = false
         segmentStartedAt = clock.elapsedRealtime()
         lastTickSecond = -1
+        timeline.announceEnded(holdEndCause)
+        timeline.clockStarted()
+        holdEndCause = SegmentEnd.SPOKEN
         if (pendingGoChime) {
             pendingGoChime = false
             cues.chime(ChimeKind.GO)
         }
+        writeSnapshot(force = true)
         ensureTicker()
         publish()
     }
@@ -556,6 +637,19 @@ class WorkoutEngine(
 
     // ---- helpers ----
 
+    /** The (round, exercise) of [step], as the timeline and the session notes record it. */
+    private fun refAt(step: Int): StepRef? {
+        val row = rowAt(step) ?: return null
+        return StepRef(round = step / rows.size + 1, rowId = row.id, rowName = row.name, rowNumber = step % rows.size + 1)
+    }
+
+    private fun segmentKind(p: Phase): SegmentKind = when (p) {
+        Phase.LEAD_IN -> SegmentKind.LEAD_IN
+        Phase.REST -> SegmentKind.REST
+        Phase.WAITING -> SegmentKind.WAIT
+        else -> SegmentKind.EXERCISE
+    }
+
     private fun phaseElapsedMs(now: Long): Long =
         phaseElapsedBeforeSegment + if (running) (now - segmentStartedAt) else 0L
 
@@ -564,6 +658,9 @@ class WorkoutEngine(
 
     private fun currentPausedMs(now: Long): Long =
         pausedMsAccum + (pauseStartedAt?.let { now - it } ?: 0L)
+
+    /** Paused time for the log, to the nearest second like the timeline's pause segments. */
+    private fun nearestSec(ms: Long): Int = ((ms.coerceAtLeast(0L) + 500L) / 1000L).toInt()
 
     /** The session's log entry as the store currently has it (the user may have edited its notes on the Log screen). */
     private fun currentLogEntry(): LogEntry? = logEntry?.let { store.findLog(it.id) ?: it }
@@ -574,7 +671,7 @@ class WorkoutEngine(
         val now = clock.elapsedRealtime()
         logEntry = entry.copy(
             elapsedSec = totalElapsedSec(wallNow),
-            pausedSec = (currentPausedMs(now) / 1000).toInt(),
+            pausedSec = nearestSec(currentPausedMs(now)),
             completedSteps = completed.size,
             totalSteps = totalSteps,
         ).also { store.upsertLog(it) }
@@ -603,6 +700,7 @@ class WorkoutEngine(
                 savedAtWall = clock.wallTime(),
             )
         )
+        store.saveTimeline(id, timeline.segments(), clock.wallTime())
     }
 
     private fun ensureTicker() {
@@ -644,6 +742,7 @@ class WorkoutEngine(
             pausedMs = currentPausedMs(now),
             finishedEntry = finishedEntry,
             announcing = holding,
+            noteTarget = if (isActive) timeline.lastExercise else null,
         )
     }
 

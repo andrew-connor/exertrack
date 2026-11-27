@@ -24,6 +24,19 @@ foreground service so chimes fire with the screen off.
   (status `IN_PROGRESS`) that is updated on every transition and closed with `COMPLETED`,
   `STOPPED` (user ended early and kept the log) or `INTERRUPTED` (process died and the user
   discarded the resume offer).
+- **Session details** (`SessionDetails`, one file per session beside the log): the session's
+  **timeline** and its **exercise notes**. Sessions logged before this existed have no details and
+  are shown, exported and backed up exactly as before.
+- **Timeline**: one `Segment` per stretch of the session, in start order: Get ready, Announcement,
+  Exercise, Rest, Waiting (manual trigger), Paused, App closed. Each records the step and the
+  exercise it belongs to (`StepRef`: round, row id, name and position at the time; rests, waits,
+  get-readys and announcements belong to the step they lead into, a pause to the step it
+  interrupted), its time of day, planned length (countdowns only), actual length with pauses left
+  out, time paused inside it, and how it ended (Time up, Done, Skipped, Back, Start from here,
+  Tapped, Finished speaking, Speech timed out, Paused, Resumed, Workout edited, Ended workout, App
+  closed, Reopened). An untimed exercise's stopwatch time is its Exercise segment's actual length.
+- **Exercise note**: the user's note on one exercise in one round of one session (`StepNote`, keyed
+  by round + row id so it survives a mid-session reorder), separate from the row's planning notes.
 
 ## Engine state machine (`engine/WorkoutEngine.kt`)
 
@@ -88,13 +101,29 @@ UI while a session is in progress.
 Timing: countdown phases store a deadline in `SystemClock.elapsedRealtime()`. A 100 ms ticker
 coroutine runs only while a countdown is running. Displayed remaining seconds are
 `ceil(remainingMs / 1000)`. Total elapsed is wall-clock since session start including pauses;
-`pausedMs` accumulates separately. Estimated remaining = sum of durations and automatic rests of
+`pausedMs` accumulates separately (logged as `pausedSec` to the nearest second, like the
+timeline's pause segments). Estimated remaining = sum of durations and automatic rests of
 the steps not yet completed (current phase's remaining used for the current clock).
 
 Persistence: a `SessionSnapshot` is written on every transition, pause/resume, and at least every
 5 seconds while a clock runs; cleared when the session ends. On launch with a snapshot present the
 UI offers "Resume {workout} at {step}?" / "Discard". Resume restores the state **paused** with the
 saved remaining time. Discard closes the log entry as INTERRUPTED.
+
+Timeline (`engine/Timeline.kt`): every public entry point sets the cause the open segment will end
+with (`primaryTap` = Done / Tapped, `skip`, `back`, `jumpTo`, the ticker = Time up, `updateWorkout`
+= Workout edited, `endSession` = Ended workout). Entering a phase closes whatever is open; the
+phase's own segment opens when its clock starts, which is at once unless an announcement holds it
+(then an Announcement segment runs first and ends Finished speaking / Tapped / Speech timed out /
+Paused / whatever transition cut it short). A pause opens a Paused segment and adds its length to
+the segment it interrupted; a pause during an announcement ends the announcement and the phase's
+clock starts on resume. Lengths use the monotonic clock, times of day the wall clock. An
+announcement that ends the moment it starts (speech unavailable) is not recorded. The timeline,
+open segments included, is saved with every snapshot write; after process death the open segments
+are closed as App closed at the last save, Resume adds an App closed segment for the gap and the
+interrupted phase continues in a new segment planned for what was left, and Discard just closes
+them. `SessionState.noteTarget` is the exercise a note made now belongs to: the running exercise,
+or between exercises the one that ran last.
 
 Ending: `endSession(keepLog = true)` moves to FINISHED with status STOPPED (the completion dialog
 appears with a notes field, same as a full completion). `endSession(keepLog = false)` deletes the
@@ -141,11 +170,26 @@ Videos never autoplay: the viewer shows the first frame and a play control. Back
 
 ## Storage (`data/Repository.kt`)
 
-Files in `context.filesDir`: `workouts.json`, `log.json`, `settings.json`, `session.json`.
-Written atomically (temp file + rename) on `Dispatchers.IO`; in-memory `StateFlow`s are the
-source of truth for the UI. Each file is `{ "schemaVersion": 1, ... }`. Workouts and rows have
-UUID ids. A sample workout is seeded on first launch. Deleting a workout never deletes its log
-entries (the log shows the snapshotted name).
+Files in `context.filesDir`: `workouts.json`, `log.json`, `settings.json`, `session.json`, and
+`details/<sessionId>.json` (one per session: timeline + exercise notes; ids that are not plain
+UUIDs are hashed into a safe name). Written atomically (temp file + rename) on a single writer
+thread; in-memory `StateFlow`s are the source of truth for the UI. Each file is
+`{ "schemaVersion": 1, ... }`. Workouts and rows have UUID ids. A sample workout is seeded on first
+launch. Deleting a workout never deletes its log entries (the log shows the snapshotted name);
+deleting a log entry deletes its details.
+
+Details are loaded on demand (`findDetails`, cached in `Repository.details`; `readDetails` for
+exports and backups reads without caching). The engine writes only the timeline
+(`saveTimeline`); exercise notes are written only through `updateStepNote` (blank removes), and
+each write keeps the other half, so a note typed mid-workout is never overwritten by the engine.
+`log.json` keeps its original format: the details never go into it, so it stays small and earlier
+history is never rewritten.
+
+History is never lost to a file the app cannot read: if `workouts.json`, `log.json` or
+`settings.json` fails to parse, or any entry in the workouts or log array is unreadable, the whole
+original file is copied to `<name>.unreadable-<yyyyMMdd-HHmmss>.json` before anything can be
+written over it (readable entries still load); an unreadable details file is copied aside the same
+way, once per run.
 
 ## Import (`io/`)
 
@@ -179,12 +223,21 @@ workout for the editor's "Re-import from file" action.
 
 - Workout as CSV in the import layout (header row `Exercise,Duration (s),Trigger (s),Notes`;
   untimed = blank duration; manual = blank trigger).
-- Log as CSV (UTF-8 with BOM, columns: date, start_time, end_time, elapsed_min, paused_min,
-  workout, completed, total, rounds, status, notes, session_id, workout_id) and as formatted
-  `.xlsx` (bold header, frozen top row, autofilter, column widths, real date/time cells, notes
-  wrapped).
-- Backup: one zip file (`backup.json` with everything plus the referenced media files); restore
-  replaces all data after confirmation and also accepts the plain JSON backups of earlier versions.
+- Log, **sessions CSV** (UTF-8 with BOM, CRLF, one row per session; columns: date, start_time,
+  end_time, elapsed_min, paused_min, active_min, workout, completed, total, rounds, status, notes,
+  session_id, workout_id; active = elapsed - paused).
+- Log, **details CSV** (same encoding, one row per timeline segment, sessions in log order,
+  segments in start order; columns: date, workout, session_start, time, since_start (H:MM:SS from
+  the session start), round, exercise_no, exercise, segment, planned_sec, actual_sec, paused_sec
+  (blank on Paused / App closed rows), ended_by, note, session_id). An exercise note is written on
+  the last Exercise row of its (round, exercise); a note whose exercise never ran gets its own
+  "Note" row. Sessions without details have no rows.
+- Log as formatted `.xlsx` with two tabs, Sessions and Details (same columns; bold header, frozen
+  top row, autofilter, column widths, real date/time cells, notes wrapped).
+- Backup: one zip file (`backup.json` with workouts, log, settings and every session's details,
+  plus the referenced media files); restore replaces all data after confirmation and also accepts
+  the plain JSON backups of earlier versions. A restore keeps the details already on the phone for
+  restored sessions the backup has none for, and removes details of sessions no longer in the log.
 - Files are written through ACTION_CREATE_DOCUMENT (Save as) and can also be shared through the
   system share sheet via a `FileProvider` cache file.
 
@@ -213,12 +266,19 @@ first launch and again whenever a session starts while it is still missing.
   the current step unless the user scrolled in the last 10 s, with a "jump to current" button when
   the current step is off-screen; tap a step to edit it (pauses any running clock; stays paused on
   close); long-press a step for "Start from here?"; bottom bar Back / big primary button / Skip;
-  top bar: mute, speech toggle, Reset (opens the End workout sheet). Completion dialog on
-  FINISHED: title, steps, elapsed, notes field, Save. Screen kept on while a session is active and
-  `Settings.keepScreenOn`.
+  top bar: mute, speech toggle, Reset (opens the End workout sheet). A Note button on the main
+  card (once an exercise has run) opens a note for `noteTarget` ("Note · Push-ups · Round 2 of
+  3"); the clock keeps running while typing and the note goes to the session and exercise
+  captured when the dialog opened; steps with a session note show a one-line preview in the list.
+  Completion surface on FINISHED: title, summary (elapsed, active, steps), session notes field,
+  Save, and an Exercise notes list (every exercise that ran, per round; tap to add or edit). Screen
+  kept on while a session is active and `Settings.keepScreenOn`.
 - **Import**: as above.
 - **Log**: entries newest first with date, workout, completed/total, status, notes preview; filter
-  by workout; tap for detail (edit notes, delete); top actions Export CSV, Export XLSX, Share.
+  by workout; tap for a full-screen detail: summary (times, elapsed, paused, active, steps, rounds,
+  status), session notes (edit), Exercise notes (edit), Timeline (since start, segment, exercise,
+  actual of planned, ended by, paused; open segments of a running session show "running"), Delete.
+  Entries without details say so. Menu: Export / Share sessions CSV, details CSV, XLSX.
 - **Settings**: speech, duck other audio, vibration mode, warning ticks, keep screen on, mute;
   Test buttons for each sound and for speech; Backup export / share / restore; version.
 
@@ -228,10 +288,10 @@ first launch and again whenever a session starts while it is still missing.
 |---|---|
 | contracts (fixed) | `data/Models.kt`, `engine/SessionState.kt`, `engine/Cues.kt` |
 | storage | `data/Json.kt`, `data/Repository.kt`, `io/Backup.kt` |
-| engine | `engine/WorkoutEngine.kt` |
+| engine | `engine/WorkoutEngine.kt`, `engine/Timeline.kt` |
 | parsing | `io/CsvParser.kt`, `io/XlsxReader.kt`, `io/WorkoutTableParser.kt` |
 | writing | `io/XlsxWriter.kt`, `io/Exporters.kt` |
 | audio + service | `audio/Tones.kt`, `audio/Speaker.kt`, `audio/AudioCues.kt`, `service/WorkoutService.kt` |
 | app + core UI | `ExertrackApp.kt`, `MainActivity.kt`, `ui/AppRoot.kt`, `ui/theme/Theme.kt`, `ui/Format.kt`, `ui/Common.kt`, `ui/HomeScreen.kt`, `ui/SettingsScreen.kt` |
 | editor + import UI | `ui/EditorScreen.kt`, `ui/RowEditSheet.kt`, `ui/ImportScreen.kt` |
-| active + log UI | `ui/ActiveWorkoutScreen.kt`, `ui/EndDialogs.kt`, `ui/LogScreen.kt` |
+| active + log UI | `ui/ActiveWorkoutScreen.kt`, `ui/EndDialogs.kt`, `ui/LogScreen.kt`, `ui/SessionNotes.kt` |

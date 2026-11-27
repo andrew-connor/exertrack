@@ -2,6 +2,8 @@ package com.exertrack.app.engine
 
 import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.LogEntry
+import com.exertrack.app.data.Segment
+import com.exertrack.app.data.SessionDetails
 import com.exertrack.app.data.SessionStatus
 import com.exertrack.app.data.Settings
 import com.exertrack.app.data.Workout
@@ -54,9 +56,14 @@ class WorkoutEngineTest {
         val touched = mutableListOf<String>()
         override fun saveSnapshot(snapshot: SessionSnapshot?) { this.snapshot = snapshot; snapshotWrites++ }
         override fun upsertLog(entry: LogEntry) { log[entry.id] = entry }
-        override fun deleteLog(entryId: String) { log.remove(entryId) }
+        override fun deleteLog(entryId: String) { log.remove(entryId); details.remove(entryId) }
         override fun findLog(entryId: String): LogEntry? = log[entryId]
         override fun touchWorkoutUsed(workoutId: String, at: Long) { touched += workoutId }
+        val details = LinkedHashMap<String, SessionDetails>()
+        override fun findDetails(sessionId: String): SessionDetails? = details[sessionId]
+        override fun saveTimeline(sessionId: String, segments: List<Segment>, savedAt: Long) {
+            details[sessionId] = (details[sessionId] ?: SessionDetails(sessionId)).copy(segments = segments, savedAt = savedAt)
+        }
     }
 
     private class Harness(scope: TestScope, settings: Settings = Settings()) {

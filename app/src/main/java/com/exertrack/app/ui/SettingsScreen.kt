@@ -180,7 +180,14 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
             // An older JSON backup carries no files, and a zip may lack some: a row must not point at nothing.
             val workouts = withContext(Dispatchers.IO) { dropMissingMedia(data.workouts, repository.mediaDir) }
-            repository.replaceAll(workouts, data.log, data.settings, manuallyOrdered = data.manuallyOrdered)
+            // A backup from before session details carries none; replaceAll then keeps the ones on this phone.
+            repository.replaceAll(
+                workouts,
+                data.log,
+                data.settings,
+                manuallyOrdered = data.manuallyOrdered,
+                details = data.details,
+            )
             busy = null
             snackbar.showSnackbar(
                 media.fold(
@@ -377,16 +384,23 @@ fun SettingsScreen(onBack: () -> Unit) {
     }
 }
 
-/** Stream the current data and media as a zip backup into [out]; the caller closes the stream. */
+/**
+ * Stream the current data and media as a zip backup into [out]; the caller closes the stream.
+ * Reads every logged session's details from disk, so call it on a background dispatcher.
+ */
 private fun writeBackup(out: OutputStream) {
     val repository = AppGraph.repository
+    val log = repository.log.value
+    // Sessions logged before timelines existed have no details and are simply left out of this list.
+    val details = log.mapNotNull { repository.readDetails(it.id) }
     Backup.writeZip(
         out,
         repository.workouts.value,
-        repository.log.value,
+        log,
         repository.settings.value,
         System.currentTimeMillis(),
         repository.mediaDir,
+        details,
     )
 }
 

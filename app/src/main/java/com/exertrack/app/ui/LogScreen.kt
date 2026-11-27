@@ -1,6 +1,7 @@
 package com.exertrack.app.ui
 
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -8,16 +9,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -44,20 +43,33 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.exertrack.app.AppGraph
 import com.exertrack.app.data.LogEntry
+import com.exertrack.app.data.Segment
+import com.exertrack.app.data.SegmentKind
+import com.exertrack.app.data.SessionDetails
 import com.exertrack.app.data.SessionStatus
 import com.exertrack.app.io.Exporters
 import com.exertrack.app.ui.theme.ExColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Workout log list, filter, detail (notes edit, delete), Export CSV / XLSX / Share (see docs/DESIGN.md). */
+/**
+ * Workout log list, filter, full-screen detail (session notes, exercise notes, timeline, delete),
+ * and the exports: sessions CSV, details CSV and XLSX, saved or shared (see docs/DESIGN.md).
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LogScreen(onBack: () -> Unit): Unit {
@@ -93,43 +105,59 @@ fun LogScreen(onBack: () -> Unit): Unit {
         scope.launch { snackbar.showSnackbar(message) }
     }
 
-    suspend fun buildBytes(entriesToExport: List<LogEntry>, xlsx: Boolean): ByteArray = withContext(Dispatchers.Default) {
-        if (xlsx) Exporters.logXlsx(entriesToExport) else Exporters.logCsv(entriesToExport)
-    }
-
-    fun exportTo(uri: Uri, xlsx: Boolean) {
-        val toExport = filtered
-        scope.launch {
-            val result = runCatching {
-                val bytes = buildBytes(toExport, xlsx)
-                withContext(Dispatchers.IO) { Files.writeTo(context, uri, bytes) }
-            }
-            snackbar.showSnackbar(
-                result.fold(
-                    onSuccess = { "Saved" },
-                    onFailure = { "Export failed: ${it.message ?: "could not write the file"}" },
-                )
-            )
+    suspend fun buildBytes(entriesToExport: List<LogEntry>, kind: LogExport): ByteArray {
+        if (kind == LogExport.SESSIONS_CSV) {
+            return withContext(Dispatchers.Default) { Exporters.logCsv(entriesToExport) }
+        }
+        // Each session's details come from its own file; read them for this export only,
+        // without keeping them all in memory.
+        val details: Map<String, SessionDetails> = withContext(Dispatchers.IO) {
+            entriesToExport.mapNotNull { e -> repository.readDetails(e.id)?.let { e.id to it } }.toMap()
+        }
+        return withContext(Dispatchers.Default) {
+            if (kind == LogExport.DETAILS_CSV) Exporters.logDetailsCsv(entriesToExport, details)
+            else Exporters.logXlsx(entriesToExport, details)
         }
     }
 
-    fun share(xlsx: Boolean) {
+    fun exportTo(uri: Uri, kind: LogExport) {
+        val toExport = filtered
+        val app = context.applicationContext
+        // The picker has already created the (empty) file, so the export must finish even if
+        // this screen is left meanwhile: it runs in the app's scope, not the screen's.
+        AppGraph.mainScope.launch {
+            val result = runCatching {
+                val bytes = buildBytes(toExport, kind)
+                withContext(Dispatchers.IO) { Files.writeTo(app, uri, bytes) }
+            }
+            val message = result.fold(
+                onSuccess = { "Saved" },
+                onFailure = { "Export failed: ${it.message ?: "could not write the file"}" },
+            )
+            if (scope.isActive) scope.launch { snackbar.showSnackbar(message) }
+            else Toast.makeText(app, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun share(kind: LogExport) {
         val toExport = filtered
         scope.launch {
             val result = runCatching {
-                val bytes = buildBytes(toExport, xlsx)
-                val name = Format.exportFileName("exertrack-log", if (xlsx) "xlsx" else "csv", System.currentTimeMillis())
-                Files.share(context, bytes, name, if (xlsx) Exporters.MIME_XLSX else Exporters.MIME_CSV)
+                val bytes = buildBytes(toExport, kind)
+                Files.share(context, bytes, kind.fileName(System.currentTimeMillis()), kind.mime)
             }
             result.onFailure { snackbar.showSnackbar("Share failed: ${it.message ?: "could not build the file"}") }
         }
     }
 
-    val exportCsv = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(Exporters.MIME_CSV)) { uri ->
-        if (uri != null) exportTo(uri, xlsx = false)
+    val exportSessionsCsv = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(Exporters.MIME_CSV)) { uri ->
+        if (uri != null) exportTo(uri, LogExport.SESSIONS_CSV)
+    }
+    val exportDetailsCsv = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(Exporters.MIME_CSV)) { uri ->
+        if (uri != null) exportTo(uri, LogExport.DETAILS_CSV)
     }
     val exportXlsx = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(Exporters.MIME_XLSX)) { uri ->
-        if (uri != null) exportTo(uri, xlsx = true)
+        if (uri != null) exportTo(uri, LogExport.XLSX)
     }
 
     Scaffold(
@@ -150,21 +178,29 @@ fun LogScreen(onBack: () -> Unit): Unit {
                             containerColor = ExColors.surfaceHigh,
                         ) {
                             val hasEntries = filtered.isNotEmpty()
-                            MenuEntry("Export CSV", hasEntries) {
+                            MenuEntry("Export sessions CSV", hasEntries) {
                                 menuOpen = false
-                                exportCsv.launch(Format.exportFileName("exertrack-log", "csv", System.currentTimeMillis()))
+                                exportSessionsCsv.launch(LogExport.SESSIONS_CSV.fileName(System.currentTimeMillis()))
+                            }
+                            MenuEntry("Export details CSV", hasEntries) {
+                                menuOpen = false
+                                exportDetailsCsv.launch(LogExport.DETAILS_CSV.fileName(System.currentTimeMillis()))
                             }
                             MenuEntry("Export XLSX", hasEntries) {
                                 menuOpen = false
-                                exportXlsx.launch(Format.exportFileName("exertrack-log", "xlsx", System.currentTimeMillis()))
+                                exportXlsx.launch(LogExport.XLSX.fileName(System.currentTimeMillis()))
                             }
-                            MenuEntry("Share CSV", hasEntries) {
+                            MenuEntry("Share sessions CSV", hasEntries) {
                                 menuOpen = false
-                                share(xlsx = false)
+                                share(LogExport.SESSIONS_CSV)
+                            }
+                            MenuEntry("Share details CSV", hasEntries) {
+                                menuOpen = false
+                                share(LogExport.DETAILS_CSV)
                             }
                             MenuEntry("Share XLSX", hasEntries) {
                                 menuOpen = false
-                                share(xlsx = true)
+                                share(LogExport.XLSX)
                             }
                         }
                     }
@@ -252,13 +288,9 @@ fun LogScreen(onBack: () -> Unit): Unit {
     }
 
     selected?.let { entry ->
-        LogDetailDialog(
+        LogDetailView(
             entry = entry,
-            onSave = { notes ->
-                repository.updateLogNotes(entry.id, notes)
-                selectedId = null
-                notify("Notes saved")
-            },
+            onSaveNotes = { notes -> repository.updateLogNotes(entry.id, notes) },
             onDelete = { deleteTarget = entry },
             onClose = { selectedId = null },
         )
@@ -323,7 +355,7 @@ private fun LogRow(entry: LogEntry, onClick: () -> Unit) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = ExColors.textDim,
             )
-            val preview = notesPreview(entry.notes)
+            val preview = notePreview(entry.notes)
             if (preview.isNotEmpty()) {
                 Text(
                     text = preview,
@@ -346,72 +378,229 @@ private fun summaryLine(entry: LogEntry): String {
 
 private fun statusText(entry: LogEntry): String = entry.status.name.lowercase().replace('_', ' ')
 
-private fun notesPreview(notes: String): String =
-    notes.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: ""
+// ---- exports ----
+
+/** The log exports and their default file names ("exertrack-log-sessions-2026-09-14.csv"). */
+private enum class LogExport(val prefix: String, val ext: String, val mime: String) {
+    SESSIONS_CSV("exertrack-log-sessions", "csv", Exporters.MIME_CSV),
+    DETAILS_CSV("exertrack-log-details", "csv", Exporters.MIME_CSV),
+    XLSX("exertrack-log", "xlsx", Exporters.MIME_XLSX);
+
+    fun fileName(now: Long): String = Format.exportFileName(prefix, ext, now)
+}
 
 // ---- detail ----
 
+/**
+ * One session over the whole screen: date and times, elapsed / paused / active, steps, rounds
+ * and status, the session notes with Save, the exercise notes (tap one to edit it; it is saved
+ * at once) and the step-by-step timeline. Sessions logged before timelines existed show a line
+ * saying so instead. A running session shows its timeline so far and cannot be deleted here.
+ */
 @Composable
-private fun LogDetailDialog(
+private fun LogDetailView(
     entry: LogEntry,
-    onSave: (notes: String) -> Unit,
+    onSaveNotes: (notes: String) -> Unit,
     onDelete: () -> Unit,
     onClose: () -> Unit,
 ) {
-    // Saveable so a draft typed before rotation survives together with the dialog itself.
+    // Saveable so a draft typed before rotation survives together with the view itself.
     var notes by rememberSaveable(entry.id) { mutableStateOf(entry.notes) }
+    var savedHere by remember(entry.id) { mutableStateOf(false) }
+    var noteEdit by rememberSaveable(entry.id, stateSaver = NoteEditSaver) { mutableStateOf<NoteEdit?>(null) }
+    val load = rememberSessionDetails(entry.id)
+    val details = load.details
+    val steps = remember(details) { details?.exerciseSteps().orEmpty() }
+    val segments = details?.segments.orEmpty()
     // The engine still owns a running session's entry and rewrites it on every transition,
     // so deleting it here would only be undone; discard it from the workout screen instead.
     val running = entry.status == SessionStatus.IN_PROGRESS
+    val changed = notes != entry.notes
 
-    AlertDialog(
-        onDismissRequest = onClose,
-        title = { Text(entry.workoutName, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+    FullScreenDialog(onDismissRequest = onClose) {
+        Column(Modifier.fillMaxSize()) {
+            ExTopBar(
+                title = entry.workoutName,
+                onBack = onClose,
+                actions = {
+                    if (!running) {
+                        TextButton(onClick = onDelete) { Text("Delete", color = ExColors.danger) }
+                    }
+                },
+            )
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 32.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                DetailRow("Date", Format.date(entry.startedAt, entry.zoneId))
-                DetailRow("Start", Format.time(entry.startedAt, entry.zoneId))
-                DetailRow("End", entry.finishedAt?.let { Format.time(it, entry.zoneId) } ?: "in progress")
-                DetailRow("Elapsed", Format.clock(entry.elapsedSec))
-                DetailRow("Paused", Format.clock(entry.pausedSec))
-                DetailRow("Steps", "${entry.completedSteps}/${entry.totalSteps}")
-                DetailRow("Rounds", entry.rounds.toString())
-                DetailRow("Status", statusText(entry))
-                if (running) {
-                    Text(
-                        text = "This session is still running.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = ExColors.textDim,
-                        modifier = Modifier.padding(top = 4.dp),
-                    )
+                item(key = "summary") {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = Format.date(entry.startedAt, entry.zoneId),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = ExColors.text,
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
+                        val end = entry.finishedAt?.let { Format.time(it, entry.zoneId) } ?: "in progress"
+                        DetailRow("Time", "${Format.time(entry.startedAt, entry.zoneId)} - $end")
+                        DetailRow("Elapsed", Format.clock(entry.elapsedSec))
+                        DetailRow("Paused", Format.clock(entry.pausedSec))
+                        DetailRow("Active", Format.active(entry))
+                        DetailRow("Steps", "${entry.completedSteps}/${entry.totalSteps}")
+                        DetailRow("Rounds", entry.rounds.toString())
+                        DetailRow("Status", statusText(entry))
+                        if (running) {
+                            Text(
+                                text = "This session is still running.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = ExColors.textDim,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                    }
                 }
-                OutlinedTextField(
-                    value = notes,
-                    onValueChange = { notes = it },
-                    label = { Text("Notes") },
-                    minLines = 2,
-                    maxLines = 6,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onSave(notes) }) { Text("Save") }
-        },
-        dismissButton = {
-            Row {
-                if (!running) {
-                    TextButton(onClick = onDelete) { Text("Delete", color = ExColors.danger) }
+                item(key = "notes") {
+                    Column(Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = notes,
+                            onValueChange = {
+                                notes = it
+                                savedHere = false
+                            },
+                            label = { Text("Notes") },
+                            minLines = 2,
+                            maxLines = 6,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (savedHere && !changed) {
+                                Text("Notes saved", style = MaterialTheme.typography.bodyMedium, color = ExColors.textDim)
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            TextButton(
+                                onClick = {
+                                    onSaveNotes(notes)
+                                    savedHere = true
+                                },
+                                enabled = changed,
+                            ) {
+                                Text("Save")
+                            }
+                        }
+                    }
                 }
-                TextButton(onClick = onClose) { Text("Close") }
+                when {
+                    details != null -> {
+                        exerciseNoteItems(steps, details, entry.rounds) { ref ->
+                            noteEdit = NoteEdit(entry.id, ref, entry.rounds)
+                        }
+                        item(key = "timeline-header") { DetailSectionHeader("Timeline") }
+                        if (segments.isEmpty()) {
+                            item(key = "timeline-empty") { DimLine("Nothing recorded yet.") }
+                        } else {
+                            items(count = segments.size, key = { "segment:$it" }) { index ->
+                                TimelineRow(segment = segments[index], sessionStart = entry.startedAt, rounds = entry.rounds)
+                            }
+                        }
+                    }
+                    load.loaded -> item(key = "no-details") {
+                        DimLine(
+                            text = "No step-by-step record for this workout. " +
+                                "Timelines are kept for workouts started after this update.",
+                            modifier = Modifier.padding(top = 12.dp),
+                        )
+                    }
+                }
             }
-        },
-    )
+        }
+
+        noteEdit?.let { edit ->
+            NoteEditDialog(
+                target = edit.ref,
+                rounds = edit.rounds,
+                initialText = details?.note(edit.ref.key)?.text.orEmpty(),
+                onSave = { text ->
+                    noteEdit = null
+                    AppGraph.repository.updateStepNote(edit.sessionId, edit.ref, text)
+                },
+                onDismiss = { noteEdit = null },
+            )
+        }
+    }
+}
+
+/**
+ * One stretch of the timeline: time since the session started, what it was and for which
+ * exercise, then how long it ran ("of" the planned length for countdowns), how it ended
+ * ("running" while still open) and any time paused. Pauses and app-closed gaps are quieter.
+ */
+@Composable
+private fun TimelineRow(segment: Segment, sessionStart: Long, rounds: Int) {
+    val minor = segment.kind == SegmentKind.PAUSE || segment.kind == SegmentKind.APP_CLOSED
+    val title = buildAnnotatedString {
+        withStyle(SpanStyle(color = segmentColor(segment.kind))) { append(segment.kind.label) }
+        append(" · ")
+        append(Format.stepLabel(segment.ref, rounds))
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (minor) 0.6f else 1f)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+    ) {
+        Text(
+            text = Format.elapsed(segment.startedAt - sessionStart),
+            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+            color = ExColors.textDim,
+            maxLines = 1,
+            modifier = Modifier.width(72.dp),
+        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = if (minor) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleMedium,
+                color = if (minor) ExColors.textDim else ExColors.text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = segmentDetail(segment),
+                style = MaterialTheme.typography.bodyMedium,
+                color = ExColors.textDim,
+            )
+        }
+    }
+}
+
+/** "45 s of 45 s · Time up · paused 0:12"; a stretch still open says "running" instead of how it ended. */
+private fun segmentDetail(segment: Segment): String {
+    val parts = ArrayList<String>(3)
+    val actual = Format.span(segment.activeMs)
+    parts += segment.plannedMs?.let { "$actual of ${Format.span(it)}" } ?: actual
+    val ended = if (segment.endedAt == null) "running" else segment.endedBy?.label
+    if (ended != null) parts += ended
+    if (segment.pausedMs > 0) parts += "paused ${Format.clockMs(segment.pausedMs)}"
+    return parts.joinToString(" · ")
+}
+
+/** The workout screen's phase colours, so the timeline reads the way the session looked. */
+private fun segmentColor(kind: SegmentKind): Color = when (kind) {
+    SegmentKind.EXERCISE -> ExColors.go
+    SegmentKind.REST -> ExColors.rest
+    SegmentKind.LEAD_IN, SegmentKind.ANNOUNCE, SegmentKind.WAIT -> ExColors.waiting
+    SegmentKind.PAUSE -> ExColors.paused
+    SegmentKind.APP_CLOSED -> ExColors.textDim
 }
 
 @Composable

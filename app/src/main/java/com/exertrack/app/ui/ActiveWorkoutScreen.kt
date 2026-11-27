@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -34,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -78,6 +80,8 @@ import com.exertrack.app.AppGraph
 import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.MediaKind
 import com.exertrack.app.data.RowMedia
+import com.exertrack.app.data.SessionDetails
+import com.exertrack.app.data.StepKey
 import com.exertrack.app.engine.Phase
 import com.exertrack.app.engine.SessionState
 import com.exertrack.app.ui.theme.ExColors
@@ -94,8 +98,9 @@ private val MediaSaver = listSaver<RowMedia?, String>(
 
 /**
  * The workout screen (see docs/DESIGN.md): counter, phase label, big clock, exercise name and
- * notes, step list that follows the current step, Back / primary / Skip buttons, edit sheet,
- * End-workout sheet, completion dialog. Loads the workout into the engine when shown in IDLE.
+ * notes, a Note button for the session note on the current (or just finished) exercise, step
+ * list that follows the current step, Back / primary / Skip buttons, edit sheet, End-workout
+ * sheet, completion screen. Loads the workout into the engine when shown in IDLE.
  * [onEditWorkout] opens the table editor (only offered while no session is active).
  */
 @Composable
@@ -109,6 +114,7 @@ fun ActiveWorkoutScreen(
     val state by engine.state.collectAsState()
     val workouts by repository.workouts.collectAsState()
     val settings by repository.settings.collectAsState()
+    val allDetails by repository.details.collectAsState()
     val workout = remember(workouts, workoutId) { workouts.firstOrNull { it.id == workoutId } }
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -148,6 +154,13 @@ fun ActiveWorkoutScreen(
     // The photo or video open in the full-screen viewer. The session keeps running underneath:
     // a glance at a form video during a rest must not stop the clock.
     var viewing by rememberSaveable(stateSaver = MediaSaver) { mutableStateOf<RowMedia?>(null) }
+    // The exercise note being written. Like the media viewer it never pauses the clock, and the
+    // session and exercise are fixed when it opens, whatever the workout does meanwhile.
+    var noteEdit by rememberSaveable(stateSaver = NoteEditSaver) { mutableStateOf<NoteEdit?>(null) }
+
+    // This session's timeline and exercise notes, for the note previews in the step list.
+    val sessionDetails = state.sessionId?.let { allDetails[it] }
+    val noteLabel = noteButtonLabel(state)
 
     val rows = state.rows
     val rounds = state.rounds
@@ -301,6 +314,16 @@ fun ActiveWorkoutScreen(
                 workoutNotesExpanded = workoutNotesExpanded,
                 onToggleWorkoutNotes = { workoutNotesExpanded = !workoutNotesExpanded },
                 onOpenMedia = { viewing = it },
+                noteLabel = noteLabel,
+                onNote = {
+                    // Read the engine now, not the last frame: the note goes where the workout is.
+                    val current = engine.state.value
+                    val sessionId = current.sessionId
+                    val target = current.noteTarget
+                    if (current.isActive && sessionId != null && target != null) {
+                        noteEdit = NoteEdit(sessionId, target, current.rounds)
+                    }
+                },
             )
             Box(
                 modifier = Modifier
@@ -314,6 +337,7 @@ fun ActiveWorkoutScreen(
                         listState = listState,
                         stepItems = stepItems,
                         state = state,
+                        details = sessionDetails,
                         onStepClick = { step ->
                             if (state.isCountingDown) engine.pause()
                             editStep = step
@@ -362,9 +386,13 @@ fun ActiveWorkoutScreen(
     }
 
     val finished = state.finishedEntry
-    if (state.phase == Phase.FINISHED && finished != null) {
+    // A note still being written when the workout ended is finished first; the completion screen
+    // would otherwise open on top of it.
+    if (state.phase == Phase.FINISHED && finished != null && noteEdit == null) {
         CompletionDialog(
             entry = finished,
+            details = rememberSessionDetails(finished.id),
+            onSaveStepNote = { ref, text -> repository.updateStepNote(finished.id, ref, text) },
             onSave = { notes ->
                 repository.updateLogNotes(finished.id, notes)
                 engine.acknowledgeFinished()
@@ -422,6 +450,22 @@ fun ActiveWorkoutScreen(
         MediaViewer(media = media, onDismiss = { viewing = null })
     }
 
+    noteEdit?.let { edit ->
+        NoteEditDialog(
+            target = edit.ref,
+            rounds = edit.rounds,
+            initialText = allDetails[edit.sessionId]?.note(edit.ref.key)?.text.orEmpty(),
+            onSave = { text ->
+                noteEdit = null
+                // A session discarded meanwhile has no log entry left to hold the note.
+                if (repository.findLog(edit.sessionId) != null) {
+                    repository.updateStepNote(edit.sessionId, edit.ref, text)
+                }
+            },
+            onDismiss = { noteEdit = null },
+        )
+    }
+
     if (showWorkoutNotes) {
         AlertDialog(
             onDismissRequest = { showWorkoutNotes = false },
@@ -450,6 +494,9 @@ private fun SessionHeader(
     workoutNotesExpanded: Boolean,
     onToggleWorkoutNotes: () -> Unit,
     onOpenMedia: (RowMedia) -> Unit,
+    /** Text of the Note button; null hides it. */
+    noteLabel: String?,
+    onNote: () -> Unit,
 ) {
     val accent = phaseColor(state)
     val row = state.currentRow
@@ -557,6 +604,23 @@ private fun SessionHeader(
                 modifier = Modifier.padding(top = 6.dp),
             )
         }
+        if (noteLabel != null) {
+            Button(
+                onClick = onNote,
+                colors = ButtonDefaults.buttonColors(containerColor = ExColors.surfaceHigh, contentColor = ExColors.text),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                modifier = Modifier.padding(top = 8.dp),
+            ) {
+                Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = noteLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         if (workoutNotes.isNotBlank()) {
             Text(
                 text = workoutNotes,
@@ -607,6 +671,19 @@ private fun secondaryLine(state: SessionState): String = when (state.phase) {
     else -> "Elapsed ${Format.elapsed(state.totalElapsedMs)} · ~${Format.shortDuration(state.estimatedRemainingSec())} left"
 }
 
+/**
+ * The Note button's text, or null while there is nothing to note (no session, or before the
+ * first exercise starts). "Note" while the exercise on screen is the one noted; between
+ * exercises the screen shows the next one, so the button names the one just finished.
+ */
+private fun noteButtonLabel(state: SessionState): String? {
+    val target = state.noteTarget ?: return null
+    if (!state.isActive || state.sessionId == null) return null
+    val onScreen = state.phase == Phase.EXERCISE && !state.announcing &&
+        state.currentRow?.id == target.rowId && state.round + 1 == target.round
+    return if (onScreen) "Note" else "Note · ${target.rowName}"
+}
+
 // ---- step list ----
 
 private sealed class StepItem(val key: String) {
@@ -641,11 +718,14 @@ private fun StepList(
     listState: LazyListState,
     stepItems: List<StepItem>,
     state: SessionState,
+    /** The session's details, for a one-line preview of each step's session note. */
+    details: SessionDetails?,
     onStepClick: (step: Int) -> Unit,
     onStepLongClick: (step: Int) -> Unit,
 ) {
     val accent = phaseColor(state)
     val highlightCurrent = state.phase != Phase.FINISHED
+    val rowCount = state.rows.size.coerceAtLeast(1)
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
@@ -662,9 +742,11 @@ private fun StepList(
                 )
                 is StepItem.Step -> {
                     val row = state.rows.getOrNull(item.rowIndex) ?: return@items
+                    val sessionNote = details?.note(StepKey(item.index / rowCount + 1, row.id))?.text.orEmpty()
                     StepRow(
                         number = item.rowIndex + 1,
                         row = row,
+                        sessionNote = notePreview(sessionNote),
                         isCurrent = highlightCurrent && item.index == state.stepIndex,
                         isCompleted = item.index in state.completedSteps,
                         accent = if (state.phase == Phase.IDLE) ExColors.waiting else accent,
@@ -682,6 +764,8 @@ private fun StepList(
 private fun StepRow(
     number: Int,
     row: ExerciseRow,
+    /** First line of this step's session note, or blank. */
+    sessionNote: String,
     isCurrent: Boolean,
     isCompleted: Boolean,
     accent: Color,
@@ -716,6 +800,15 @@ private fun StepRow(
                 style = MaterialTheme.typography.bodyMedium,
                 color = ExColors.textDim,
             )
+            if (sessionNote.isNotBlank()) {
+                Text(
+                    text = "Note: $sessionNote",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ExColors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (isCompleted) {
             Spacer(Modifier.width(8.dp))

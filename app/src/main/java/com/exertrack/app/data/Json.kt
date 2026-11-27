@@ -80,13 +80,18 @@ object Json {
 
     fun parseWorkoutsDocument(text: String): List<Workout> = parseWorkoutsFile(text).workouts
 
-    data class WorkoutsFile(val workouts: List<Workout>, val manuallyOrdered: Boolean)
+    /** [complete] is false when part of the file could not be read (the caller keeps a copy of it). */
+    data class WorkoutsFile(val workouts: List<Workout>, val manuallyOrdered: Boolean, val complete: Boolean = true)
 
     fun parseWorkoutsFile(text: String): WorkoutsFile {
         val o = JSONObject(text)
         val arr = o.optJSONArray("workouts")
-        val workouts = if (arr == null) emptyList() else (0 until arr.length()).map { workout(arr.getJSONObject(it)) }
-        return WorkoutsFile(workouts, manuallyOrdered = o.optInt("orderVersion", 0) >= MANUAL_ORDER_VERSION)
+        val workouts = objects(arr).map { workout(it) }
+        return WorkoutsFile(
+            workouts,
+            manuallyOrdered = o.optInt("orderVersion", 0) >= MANUAL_ORDER_VERSION,
+            complete = arr != null && workouts.size == arr.length(),
+        )
     }
 
     // ---- log ----
@@ -129,10 +134,88 @@ object Json {
         .put("entries", JSONArray().apply { list.forEach { put(logEntry(it)) } })
         .toString(2)
 
-    fun parseLogDocument(text: String): List<LogEntry> {
-        val arr = JSONObject(text).optJSONArray("entries") ?: return emptyList()
-        return (0 until arr.length()).map { logEntry(arr.getJSONObject(it)) }
+    fun parseLogDocument(text: String): List<LogEntry> = parseLogFile(text).entries
+
+    /** [complete] is false when part of the file could not be read (the caller keeps a copy of it). */
+    data class LogFile(val entries: List<LogEntry>, val complete: Boolean)
+
+    fun parseLogFile(text: String): LogFile {
+        val arr = JSONObject(text).optJSONArray("entries")
+        val entries = objects(arr).map { logEntry(it) }
+        return LogFile(entries, complete = arr != null && entries.size == arr.length())
     }
+
+    // ---- session details (timeline + exercise notes) ----
+
+    fun stepRef(r: StepRef): JSONObject = JSONObject()
+        .put("round", r.round)
+        .put("rowId", r.rowId)
+        .put("rowName", r.rowName)
+        .put("rowNumber", r.rowNumber)
+
+    fun stepRef(o: JSONObject): StepRef = StepRef(
+        round = o.optInt("round", 1),
+        rowId = o.optString("rowId"),
+        rowName = o.optString("rowName"),
+        rowNumber = o.optInt("rowNumber", 0),
+    )
+
+    fun segment(s: Segment): JSONObject = JSONObject()
+        .put("kind", s.kind.name)
+        .put("step", s.step)
+        .put("ref", stepRef(s.ref))
+        .put("startedAt", s.startedAt)
+        .put("endedAt", s.endedAt ?: JSONObject.NULL)
+        .put("plannedMs", s.plannedMs ?: JSONObject.NULL)
+        .put("activeMs", s.activeMs)
+        .put("pausedMs", s.pausedMs)
+        .put("endedBy", s.endedBy?.name ?: JSONObject.NULL)
+
+    /** Null when the entry is unusable (unknown kind or no exercise reference). */
+    fun segment(o: JSONObject): Segment? {
+        val kind = runCatching { SegmentKind.valueOf(o.optString("kind")) }.getOrNull() ?: return null
+        val ref = o.optJSONObject("ref")?.let { stepRef(it) } ?: return null
+        return Segment(
+            kind = kind,
+            step = o.optInt("step", 0),
+            ref = ref,
+            startedAt = o.optLong("startedAt", 0L),
+            endedAt = longOrNull(o, "endedAt"),
+            plannedMs = longOrNull(o, "plannedMs"),
+            activeMs = o.optLong("activeMs", 0L).coerceAtLeast(0L),
+            pausedMs = o.optLong("pausedMs", 0L).coerceAtLeast(0L),
+            endedBy = stringOrNull(o, "endedBy")?.let { name -> runCatching { SegmentEnd.valueOf(name) }.getOrNull() },
+        )
+    }
+
+    fun stepNote(n: StepNote): JSONObject = JSONObject()
+        .put("ref", stepRef(n.ref))
+        .put("text", n.text)
+        .put("updatedAt", n.updatedAt)
+
+    fun stepNote(o: JSONObject): StepNote? {
+        val ref = o.optJSONObject("ref")?.let { stepRef(it) } ?: return null
+        return StepNote(ref = ref, text = o.optString("text"), updatedAt = o.optLong("updatedAt", 0L))
+    }
+
+    fun details(d: SessionDetails): JSONObject = JSONObject()
+        .put("sessionId", d.sessionId)
+        .put("savedAt", d.savedAt)
+        .put("segments", JSONArray().apply { d.segments.forEach { put(segment(it)) } })
+        .put("notes", JSONArray().apply { d.notes.forEach { put(stepNote(it)) } })
+
+    /** Entries that cannot be read are dropped one by one; the rest of the document still loads. */
+    fun details(o: JSONObject): SessionDetails = SessionDetails(
+        sessionId = o.optString("sessionId"),
+        savedAt = o.optLong("savedAt", 0L),
+        segments = objects(o.optJSONArray("segments")).mapNotNull { segment(it) },
+        notes = objects(o.optJSONArray("notes")).mapNotNull { stepNote(it) },
+    )
+
+    fun detailsDocument(d: SessionDetails): String =
+        details(d).put("schemaVersion", SCHEMA_VERSION).toString()
+
+    fun parseDetailsDocument(text: String): SessionDetails = details(JSONObject(text))
 
     // ---- settings ----
 
@@ -193,6 +276,10 @@ object Json {
     fun parseSnapshotDocument(text: String): SessionSnapshot = snapshot(JSONObject(text))
 
     // ---- helpers ----
+
+    /** The JSON objects in [arr], skipping anything that is not an object. */
+    fun objects(arr: JSONArray?): List<JSONObject> =
+        if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
 
     fun intOrNull(o: JSONObject, key: String): Int? = if (!o.has(key) || o.isNull(key)) null else o.optInt(key)
     fun longOrNull(o: JSONObject, key: String): Long? = if (!o.has(key) || o.isNull(key)) null else o.optLong(key)

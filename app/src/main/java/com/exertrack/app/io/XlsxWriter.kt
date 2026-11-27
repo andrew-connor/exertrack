@@ -35,7 +35,7 @@ data class XSheet(
  * docProps, xl/workbook.xml, xl/_rels/workbook.xml.rels, xl/styles.xml, xl/sharedStrings.xml
  * (or inline strings) and one worksheet per [XSheet]. Formatting: bold header row with a light
  * fill, frozen top row, autofilter over the used range, column widths, number formats
- * yyyy-mm-dd / hh:mm / yyyy-mm-dd hh:mm for [XCell.DateTime], wrapped text for Text(wrap = true).
+ * yyyy-mm-dd / hh:mm:ss / yyyy-mm-dd hh:mm for [XCell.DateTime], wrapped text for Text(wrap = true).
  * Sheet names are sanitised to Excel's rules (31 chars, no []:*?/\ ) and made unique.
  *
  * Every string is written as an inline string (`t="inlineStr"`), so no sharedStrings part is
@@ -50,7 +50,7 @@ object XlsxWriter {
     const val STYLE_HEADER = 1
     /** Number format `yyyy-mm-dd`. */
     const val STYLE_DATE = 2
-    /** Number format `hh:mm`. */
+    /** Number format `hh:mm:ss` (the log exports record times to the second, as the CSVs do). */
     const val STYLE_TIME = 3
     /** Number format `yyyy-mm-dd hh:mm`. */
     const val STYLE_DATE_TIME = 4
@@ -198,7 +198,7 @@ object XlsxWriter {
         append("<styleSheet xmlns=\"").append(NS_MAIN).append("\">")
         append("<numFmts count=\"3\">")
         append("<numFmt numFmtId=\"").append(NUM_FMT_DATE).append("\" formatCode=\"yyyy-mm-dd\"/>")
-        append("<numFmt numFmtId=\"").append(NUM_FMT_TIME).append("\" formatCode=\"hh:mm\"/>")
+        append("<numFmt numFmtId=\"").append(NUM_FMT_TIME).append("\" formatCode=\"hh:mm:ss\"/>")
         append("<numFmt numFmtId=\"").append(NUM_FMT_DATE_TIME).append("\" formatCode=\"yyyy-mm-dd hh:mm\"/>")
         append("</numFmts>")
         append("<fonts count=\"2\">")

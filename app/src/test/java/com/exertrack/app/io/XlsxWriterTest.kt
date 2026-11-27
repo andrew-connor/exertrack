@@ -177,7 +177,7 @@ class XlsxWriterTest {
 
         val xfs = styles.elements("cellXfs").single().children("xf")
         assertEquals("yyyy-mm-dd", codes[xfs[XlsxWriter.STYLE_DATE].getAttribute("numFmtId")])
-        assertEquals("hh:mm", codes[xfs[XlsxWriter.STYLE_TIME].getAttribute("numFmtId")])
+        assertEquals("hh:mm:ss", codes[xfs[XlsxWriter.STYLE_TIME].getAttribute("numFmtId")])
         assertEquals("yyyy-mm-dd hh:mm", codes[xfs[XlsxWriter.STYLE_DATE_TIME].getAttribute("numFmtId")])
         val wrapAlignment = xfs[XlsxWriter.STYLE_WRAP].children("alignment").single()
         assertEquals("1", wrapAlignment.getAttribute("wrapText"))

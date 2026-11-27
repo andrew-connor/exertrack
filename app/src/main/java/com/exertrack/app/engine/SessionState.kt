@@ -2,6 +2,7 @@ package com.exertrack.app.engine
 
 import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.LogEntry
+import com.exertrack.app.data.StepRef
 import com.exertrack.app.data.Workout
 
 enum class Phase { IDLE, LEAD_IN, EXERCISE, REST, WAITING, FINISHED }
@@ -41,6 +42,11 @@ data class SessionState(
     val pausedMs: Long = 0,
     /** The log entry for the session that just ended (FINISHED only); the completion dialog edits its notes. */
     val finishedEntry: LogEntry? = null,
+    /**
+     * The exercise a session note made now belongs to: the exercise that is running, or between
+     * exercises the one that ran last. Null before the first exercise starts and outside a session.
+     */
+    val noteTarget: StepRef? = null,
 ) {
     val rows: List<ExerciseRow> get() = workout?.rows ?: emptyList()
     val rounds: Int get() = workout?.rounds ?: 1

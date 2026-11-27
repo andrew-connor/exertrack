@@ -1,13 +1,22 @@
 package com.exertrack.app.io
 
 import com.exertrack.app.data.ExerciseRow
+import com.exertrack.app.data.Json
 import com.exertrack.app.data.LogEntry
 import com.exertrack.app.data.MediaKind
 import com.exertrack.app.data.RowMedia
+import com.exertrack.app.data.Segment
+import com.exertrack.app.data.SegmentEnd
+import com.exertrack.app.data.SegmentKind
+import com.exertrack.app.data.SessionDetails
 import com.exertrack.app.data.SessionStatus
 import com.exertrack.app.data.Settings
+import com.exertrack.app.data.StepNote
+import com.exertrack.app.data.StepRef
 import com.exertrack.app.data.VibrationMode
 import com.exertrack.app.data.Workout
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -92,6 +101,35 @@ class BackupTest {
     )
 
     private val exportedAt = 123_456L
+
+    private val squats = StepRef(round = 1, rowId = "r1", rowName = "Squats", rowNumber = 1)
+
+    private val exercise = Segment(
+        kind = SegmentKind.EXERCISE,
+        step = 0,
+        ref = squats,
+        startedAt = 4_000L,
+        endedAt = 51_000L,
+        plannedMs = 40_000L,
+        activeMs = 40_000L,
+        pausedMs = 7_000L,
+        endedBy = SegmentEnd.TIMER,
+    )
+
+    private val details = listOf(
+        SessionDetails(
+            sessionId = "s1",
+            segments = listOf(
+                Segment(SegmentKind.LEAD_IN, 0, squats, 1_000L, 4_000L, 3_000L, 3_000L, 0L, SegmentEnd.TIMER),
+                exercise,
+                Segment(SegmentKind.PAUSE, 0, squats, 10_000L, 17_000L, null, 7_000L, 0L, SegmentEnd.RESUMED),
+                // Still open when the backup was made.
+                Segment(SegmentKind.REST, 1, StepRef(1, "r2", "Plank", 2), 51_000L, null, 15_000L, 2_000L, 0L, null),
+            ),
+            notes = listOf(StepNote(squats, "Knees, \"ok\"\nnext time deeper", 60_000L)),
+            savedAt = 53_000L,
+        ),
+    )
 
     private fun mediaDirWithFiles(): File {
         val dir = temp.newFolder("media")
@@ -305,5 +343,94 @@ class BackupTest {
         assertFalse(File(temp.root, "evil").exists())
         assertFalse(File(target.parentFile, "evil").exists())
         assertFalse(File(target, "sub").exists())
+    }
+
+    // ---- session details ----
+
+    @Test
+    fun `details survive a zip round trip`() {
+        val out = ByteArrayOutputStream()
+        Backup.writeZip(out, workouts, log, settings, exportedAt, mediaDirWithFiles(), details)
+        val bytes = out.toByteArray()
+        val json = String(entries(bytes).getValue("backup.json"), StandardCharsets.UTF_8)
+        assertEquals(Backup.toJson(workouts, log, settings, exportedAt, details), json)
+
+        val data = Backup.readZipJson(ByteArrayInputStream(bytes))
+        assertSameData(data)
+        assertEquals(details, data.details)
+        assertEquals(details, Backup.readAny { ByteArrayInputStream(bytes) }.details)
+    }
+
+    @Test
+    fun `details survive a plain json round trip`() {
+        val json = Backup.toJson(workouts, log, settings, exportedAt, details).toByteArray(StandardCharsets.UTF_8)
+        val data = Backup.readAny { ByteArrayInputStream(json) }
+        assertSameData(data)
+        assertEquals(details, data.details)
+    }
+
+    @Test
+    fun `a backup without details parses as before with no details`() {
+        val o = JSONObject(Backup.toJson(workouts, log, settings, exportedAt, details))
+        o.remove("details")
+        val data = Backup.parse(o.toString())
+        assertSameData(data)
+        assertEquals(log, data.log)
+        assertTrue(data.details.isEmpty())
+
+        // A backup written before session details existed, as an earlier version wrote it.
+        val old = """
+            {
+              "app": "Exertrack",
+              "schemaVersion": 1,
+              "orderVersion": 1,
+              "exportedAt": 99,
+              "workouts": [{"id": "w9", "name": "Old", "rows": [{"id": "r9", "name": "Burpees", "durationSec": 30}]}],
+              "log": [{"id": "s9", "workoutId": "w9", "workoutName": "Old", "startedAt": 5000, "finishedAt": 65000,
+                       "zoneId": "UTC", "elapsedSec": 60, "pausedSec": 0, "completedSteps": 1, "totalSteps": 1,
+                       "rounds": 1, "rowCount": 1, "status": "COMPLETED", "notes": "Hard"}],
+              "settings": {"speechEnabled": false}
+            }
+        """.trimIndent()
+        val oldData = Backup.parse(old)
+        assertEquals(listOf("w9"), oldData.workouts.map { it.id })
+        assertEquals(listOf("s9"), oldData.log.map { it.id })
+        assertEquals("Hard", oldData.log[0].notes)
+        assertEquals(60, oldData.log[0].elapsedSec)
+        assertFalse(oldData.settings.speechEnabled)
+        assertTrue(oldData.details.isEmpty())
+    }
+
+    @Test
+    fun `unreadable details entries are skipped and the rest kept`() {
+        val o = JSONObject(Backup.toJson(workouts, log, settings, exportedAt, details))
+        val arr = o.getJSONArray("details")
+        arr.put(42)
+        arr.put("not an object")
+        arr.put(JSONObject.NULL)
+        // No session id: nothing to attach it to.
+        arr.put(JSONObject().put("segments", JSONArray()))
+        // One unknown segment kind among good ones: only that segment is lost.
+        arr.put(
+            JSONObject()
+                .put("sessionId", "s2")
+                .put("savedAt", 7L)
+                .put("segments", JSONArray().put(JSONObject().put("kind", "NOPE")).put(Json.segment(exercise)))
+                .put("notes", "garbage"),
+        )
+        val data = Backup.parse(o.toString())
+        assertSameData(data)
+        assertEquals(listOf("s1", "s2"), data.details.map { it.sessionId })
+        assertEquals(details[0], data.details[0])
+        assertEquals(listOf(exercise), data.details[1].segments)
+        assertTrue(data.details[1].notes.isEmpty())
+    }
+
+    @Test
+    fun `a details value that is not an array is ignored`() {
+        val o = JSONObject(Backup.toJson(workouts, log, settings, exportedAt)).put("details", "oops")
+        val data = Backup.parse(o.toString())
+        assertSameData(data)
+        assertTrue(data.details.isEmpty())
     }
 }
