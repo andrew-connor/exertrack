@@ -4,6 +4,7 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -569,7 +571,7 @@ private fun TimelineRow(segment: Segment, sessionStart: Long, rounds: Int) {
             style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
             color = ExColors.textDim,
             maxLines = 1,
-            modifier = Modifier.width(72.dp),
+            modifier = Modifier.width(textWidth(56.dp)),
         )
         Column(Modifier.weight(1f)) {
             Text(
@@ -615,7 +617,7 @@ private fun DetailRow(label: String, value: String) {
             text = label,
             style = MaterialTheme.typography.bodyMedium,
             color = ExColors.textDim,
-            modifier = Modifier.width(96.dp),
+            modifier = Modifier.width(textWidth(76.dp)),
         )
         Text(
             text = value,
@@ -625,11 +627,24 @@ private fun DetailRow(label: String, value: String) {
     }
 }
 
+/**
+ * One option of the export menu, as wide as its name. (A DropdownMenuItem stops at 280 dp, which
+ * breaks these names in two when the phone's text is set large.)
+ */
 @Composable
 private fun MenuEntry(label: String, enabled: Boolean, onClick: () -> Unit) {
-    DropdownMenuItem(
-        text = { Text(label, color = if (enabled) ExColors.text else ExColors.textDim) },
-        enabled = enabled,
-        onClick = onClick,
-    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (enabled) ExColors.text else ExColors.textDim,
+        )
+    }
 }

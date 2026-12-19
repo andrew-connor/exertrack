@@ -433,7 +433,7 @@ private fun SheetCard(
                     item.table.rows.forEachIndexed { index, parsed ->
                         PreviewRow(parsed)
                         // The rest a trigger stands for: after the last row it only comes between rounds.
-                        parsed.restAfter?.takeIf { index < item.table.rows.lastIndex || rounds > 1 }?.let { RestPreviewRow(it, rowNumber = null) }
+                        parsed.restAfter?.takeIf { index < item.table.rows.lastIndex || rounds > 1 }?.let { TriggerRestRow(it) }
                     }
                 }
             }
@@ -441,20 +441,15 @@ private fun SheetCard(
     }
 }
 
-/** A rest in the preview: one of its own rows, or (without a [rowNumber]) what the trigger above it becomes. */
+/** The rest that the trigger of the row above becomes; it has no row of its own, so no number either. */
 @Composable
-private fun RestPreviewRow(rest: WorkoutRow, rowNumber: Int?) {
+private fun TriggerRestRow(rest: WorkoutRow) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 6.dp),
     ) {
-        Text(
-            text = rowNumber?.toString().orEmpty(),
-            style = MaterialTheme.typography.bodyMedium,
-            color = ExColors.textDim,
-            modifier = Modifier.width(40.dp),
-        )
+        Spacer(Modifier.width(textWidth(32.dp)))
         Text(
             text = "${rest.name} · ${Format.rowDuration(rest)}",
             style = MaterialTheme.typography.bodyLarge,
@@ -465,10 +460,6 @@ private fun RestPreviewRow(rest: WorkoutRow, rowNumber: Int?) {
 
 @Composable
 private fun PreviewRow(parsed: ParsedRow) {
-    if (parsed.row?.isRest == true && parsed.warning == null && parsed.row.notes.isEmpty()) {
-        RestPreviewRow(parsed.row, parsed.rowNumber)
-        return
-    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -478,23 +469,25 @@ private fun PreviewRow(parsed: ParsedRow) {
             text = parsed.rowNumber.toString(),
             style = MaterialTheme.typography.bodyMedium,
             color = ExColors.textDim,
-            modifier = Modifier.width(40.dp),
+            modifier = Modifier.width(textWidth(32.dp)),
         )
         Column(Modifier.weight(1f)) {
             val row = parsed.row
             if (row != null) {
                 Text(
-                    text = row.name,
+                    text = if (row.isRest) "${row.name} · ${Format.rowDuration(row)}" else row.name,
                     style = MaterialTheme.typography.bodyLarge,
                     color = if (row.isRest) ExColors.rest else ExColors.text,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = Format.rowDuration(row),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = ExColors.textDim,
-                )
+                if (!row.isRest) {
+                    Text(
+                        text = Format.rowDuration(row),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ExColors.textDim,
+                    )
+                }
                 val firstLine = row.notes.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
                 if (!firstLine.isNullOrEmpty()) {
                     Text(

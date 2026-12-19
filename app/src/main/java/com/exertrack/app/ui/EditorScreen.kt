@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -89,6 +90,7 @@ fun EditorScreen(
     val workouts by repository.workouts.collectAsState()
     val session by engine.state.collectAsState()
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
     val workout = workouts.firstOrNull { it.id == workoutId }
@@ -179,8 +181,16 @@ fun EditorScreen(
     var newRowIsRest by rememberSaveable(workoutId) { mutableStateOf(false) }
     var newRowAfterId by rememberSaveable(workoutId) { mutableStateOf<String?>(null) }
 
+    // Both sheets first take the focus off the text fields above the list: the list would jump back
+    // up to a focused one when the sheet's keyboard closes.
+    fun openRow(rowId: String) {
+        focusManager.clearFocus()
+        editingRowId = rowId
+    }
+
     fun openNewRow(rest: Boolean, afterId: String? = null) {
         if (locked) return
+        focusManager.clearFocus()
         newRowIsRest = rest
         newRowAfterId = afterId
         newRowId = newId()
@@ -342,7 +352,7 @@ fun EditorScreen(
                         },
                         structuralEnabled = structuralEnabled,
                         modifier = cardModifier,
-                        onEdit = { editingRowId = row.id },
+                        onEdit = { openRow(row.id) },
                         onDelete = { deleteRowId = row.id },
                     )
                 } else {
@@ -353,7 +363,7 @@ fun EditorScreen(
                         structuralEnabled = structuralEnabled,
                         duplicating = duplicatingRowId == row.id,
                         modifier = cardModifier,
-                        onEdit = { editingRowId = row.id },
+                        onEdit = { openRow(row.id) },
                         onAddRest = { openNewRow(rest = true, afterId = row.id) },
                         onDuplicate = { duplicateRow(row) },
                         onDelete = { deleteRowId = row.id },

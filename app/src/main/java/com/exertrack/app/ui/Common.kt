@@ -19,11 +19,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.exertrack.app.ui.theme.ExColors
 
 /** Shared building blocks so every screen looks the same. */
+
+/**
+ * The width of a column of short text (labels, times, row numbers): [width] at the normal text
+ * size, growing with the text size set on the phone so that the text still fits.
+ */
+@Composable
+fun textWidth(width: Dp): Dp = width * LocalDensity.current.fontScale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

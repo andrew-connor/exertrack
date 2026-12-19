@@ -284,7 +284,9 @@ workout for the editor's "Re-import from file" action.
 
 Single-activity, hand-rolled back stack (`Screen` sealed class). Dark theme, large type. The activity is
 locked to portrait (the timer layout does not fit a phone in landscape). POST_NOTIFICATIONS is requested on
-first launch and again whenever a session starts while it is still missing.
+first launch and again whenever a session starts while it is still missing. Text follows the text size set
+on the phone, so columns of short text (labels, times, row numbers) take their width from `textWidth`, which
+grows with it.
 
 - **Home**: workout cards in the user's own order (press and hold a card and drag it; the
   repository list order is the display order, and files from before manual ordering are sorted
