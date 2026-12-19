@@ -55,11 +55,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.exertrack.app.AppGraph
-import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.MediaFiles
 import com.exertrack.app.data.Repository
 import com.exertrack.app.data.RowMedia
 import com.exertrack.app.data.Workout
+import com.exertrack.app.data.WorkoutRow
 import com.exertrack.app.data.newId
 import com.exertrack.app.ui.theme.ExColors
 import kotlinx.coroutines.Dispatchers
@@ -67,12 +67,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val LOCKED_HINT = "Finish or reset the running workout to change the list"
-private const val ROUNDS_HINT = "Rounds repeat the whole list; the last exercise's trigger is used between rounds"
+private const val ROUNDS_HINT = "Rounds repeat the whole list. A rest at the end of it only runs between rounds."
 
 /**
  * Workout table editor (see docs/DESIGN.md). Autosaves through the repository, workout notes
- * included. Row cards are numbered "3/12" and show a preview of an attached photo or video;
- * duplicating such a row copies the file so no two rows share one. "Replace rows from file" opens
+ * included. Exercises and rests are cards of their own in one list; exercises are numbered "3/12"
+ * and show a preview of an attached photo or video; duplicating such an exercise copies the file
+ * so no two rows share one. "Replace rows from file" opens
  * the document picker and hands the chosen URI to [onImportFile]; "Re-import from source" does the
  * same with the stored sourceUri. Structural edits are disabled while a session for this workout
  * is active; field edits, notes and media stay editable.
@@ -106,7 +107,7 @@ fun EditorScreen(
         if (engine.state.value.workout?.id == saved.id) engine.updateWorkout(saved)
     }
 
-    fun updateRows(transform: (List<ExerciseRow>) -> List<ExerciseRow>) {
+    fun updateRows(transform: (List<WorkoutRow>) -> List<WorkoutRow>) {
         persist { it.copy(rows = transform(it.rows)) }
     }
 
@@ -133,7 +134,7 @@ fun EditorScreen(
         }
     }
 
-    fun duplicateRow(row: ExerciseRow) {
+    fun duplicateRow(row: WorkoutRow) {
         val media = row.media
         if (media == null) {
             insertDuplicate(row.id, null)
@@ -172,8 +173,18 @@ fun EditorScreen(
 
     // ---- sheets and dialogs ----
     var editingRowId by rememberSaveable(workoutId) { mutableStateOf<String?>(null) }
-    var newRowId by rememberSaveable(workoutId) { mutableStateOf<String?>(null) }
     var deleteRowId by rememberSaveable(workoutId) { mutableStateOf<String?>(null) }
+    // The row being added: the id it will get, what it is, and the row it goes after (null = the end).
+    var newRowId by rememberSaveable(workoutId) { mutableStateOf<String?>(null) }
+    var newRowIsRest by rememberSaveable(workoutId) { mutableStateOf(false) }
+    var newRowAfterId by rememberSaveable(workoutId) { mutableStateOf<String?>(null) }
+
+    fun openNewRow(rest: Boolean, afterId: String? = null) {
+        if (locked) return
+        newRowIsRest = rest
+        newRowAfterId = afterId
+        newRowId = newId()
+    }
 
     val filePicker = rememberLauncherForActivityResult(PersistableOpenDocument) { uri ->
         if (uri != null) {
@@ -187,13 +198,22 @@ fun EditorScreen(
         contentColor = ExColors.text,
         topBar = { ExTopBar(title = "Edit workout", onBack = onBack) },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = { if (!locked) newRowId = newId() },
-                icon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                text = { Text("Add exercise") },
-                containerColor = if (locked) ExColors.surfaceHigh else MaterialTheme.colorScheme.primary,
-                contentColor = if (locked) ExColors.textDim else MaterialTheme.colorScheme.onPrimary,
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ExtendedFloatingActionButton(
+                    onClick = { openNewRow(rest = true) },
+                    icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                    text = { Text("Add rest") },
+                    containerColor = ExColors.surfaceHigh,
+                    contentColor = if (locked) ExColors.textDim else ExColors.rest,
+                )
+                ExtendedFloatingActionButton(
+                    onClick = { openNewRow(rest = false) },
+                    icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                    text = { Text("Add exercise") },
+                    containerColor = if (locked) ExColors.surfaceHigh else MaterialTheme.colorScheme.primary,
+                    contentColor = if (locked) ExColors.textDim else MaterialTheme.colorScheme.onPrimary,
+                )
+            }
         },
     ) { padding ->
         val listState = rememberLazyListState()
@@ -281,13 +301,13 @@ fun EditorScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = if (workout.rows.size == 1) "1 exercise" else "${workout.rows.size} exercises",
+                        text = Format.rowCounts(workout.rows),
                         style = MaterialTheme.typography.titleMedium,
                         color = ExColors.text,
                     )
                     if (workout.rows.size > 1 && !locked) {
                         Text(
-                            text = "Press and hold an exercise to move it",
+                            text = "Press and hold an exercise or rest to move it",
                             style = MaterialTheme.typography.bodyMedium,
                             color = ExColors.textDim,
                         )
@@ -306,20 +326,39 @@ fun EditorScreen(
                 }
             }
 
-            itemsIndexed(workout.rows, key = { _, row -> row.id }) { index, row ->
-                RowCard(
-                    row = row,
-                    position = index + 1,
-                    total = workout.rows.size,
-                    structuralEnabled = !locked && duplicatingRowId == null,
-                    duplicating = duplicatingRowId == row.id,
-                    modifier = Modifier
-                        .reorderable(reorder, row.id, enabled = !locked && duplicatingRowId == null)
-                        .then(if (reorder.isDragging(row.id)) Modifier else Modifier.animateItem()),
-                    onEdit = { editingRowId = row.id },
-                    onDuplicate = { duplicateRow(row) },
-                    onDelete = { deleteRowId = row.id },
-                )
+            val structuralEnabled = !locked && duplicatingRowId == null
+            val lastExercise = workout.rows.indexOfLast { !it.isRest }
+            itemsIndexed(workout.rows, key = { _, row -> row.id }, contentType = { _, row -> row.isRest }) { index, row ->
+                val cardModifier = Modifier
+                    .reorderable(reorder, row.id, enabled = structuralEnabled)
+                    .then(if (reorder.isDragging(row.id)) Modifier else Modifier.animateItem())
+                if (row.isRest) {
+                    RestCard(
+                        rest = row,
+                        usage = when {
+                            index < lastExercise -> null
+                            workout.rounds > 1 && lastExercise >= 0 -> "Between rounds only"
+                            else -> "Not used: no exercise comes after it"
+                        },
+                        structuralEnabled = structuralEnabled,
+                        modifier = cardModifier,
+                        onEdit = { editingRowId = row.id },
+                        onDelete = { deleteRowId = row.id },
+                    )
+                } else {
+                    ExerciseCard(
+                        row = row,
+                        position = workout.exerciseNumber(index),
+                        total = workout.exerciseCount,
+                        structuralEnabled = structuralEnabled,
+                        duplicating = duplicatingRowId == row.id,
+                        modifier = cardModifier,
+                        onEdit = { editingRowId = row.id },
+                        onAddRest = { openNewRow(rest = true, afterId = row.id) },
+                        onDuplicate = { duplicateRow(row) },
+                        onDelete = { deleteRowId = row.id },
+                    )
+                }
             }
 
             item(key = "file-actions") {
@@ -370,7 +409,7 @@ fun EditorScreen(
     editingRow?.let { row ->
         RowEditSheet(
             row = row,
-            title = "Edit exercise ${editingIndex + 1}/${workout.rows.size}",
+            title = if (row.isRest) "Edit rest" else "Edit exercise ${workout.exerciseNumber(editingIndex)}/${workout.exerciseCount}",
             onDismiss = { editingRowId = null },
             onSave = { saved ->
                 updateRows { rows -> rows.map { if (it.id == row.id) saved.copy(id = row.id) else it } }
@@ -387,22 +426,35 @@ fun EditorScreen(
 
     // ---- add a new row ----
     // The id is fixed while the sheet is open, so its field state survives recomposition.
-    val newRow = newRowId?.let { id -> ExerciseRow(id = id, name = "") }
-    newRow?.let { blank ->
+    newRowId?.let { id ->
+        val before = workout.rows.take(insertionIndex(workout.rows, newRowAfterId))
+        val blank = if (newRowIsRest) {
+            // Most workouts use one length throughout: suggest that of the rest above.
+            val similar = before.lastOrNull { it.isRest } ?: workout.rows.lastOrNull { it.isRest }
+            WorkoutRow.rest(similar?.durationSec, id = id)
+        } else {
+            WorkoutRow(id = id, name = "")
+        }
+
+        fun insert(saved: WorkoutRow) = updateRows { rows ->
+            rows.toMutableList().apply { add(insertionIndex(rows, newRowAfterId), saved.copy(id = id)) }
+        }
+
         RowEditSheet(
             row = blank,
-            title = "New exercise ${workout.rows.size + 1}",
-            // "Save and add another" has already moved on to a fresh id by the time the sheet
-            // reports this dismissal, and that fresh sheet must stay open.
-            onDismiss = { if (newRowId == blank.id) newRowId = null },
+            title = if (newRowIsRest) "New rest" else "New exercise ${before.count { !it.isRest } + 1}",
+            // "Save and add ..." has already moved on to a fresh id by the time the sheet reports
+            // this dismissal, and that fresh sheet must stay open.
+            onDismiss = { if (newRowId == id) newRowId = null },
             onSave = { saved ->
-                updateRows { rows -> rows + saved.copy(id = blank.id) }
+                insert(saved)
                 newRowId = null
             },
-            onSaveAndAddAnother = { saved ->
-                updateRows { rows -> rows + saved.copy(id = blank.id) }
-                // A new id re-keys the sheet's field state, so the next one opens blank.
-                newRowId = if (locked) null else newId()
+            onSaveAndAdd = { saved, restNext ->
+                insert(saved)
+                // A new id re-keys the sheet's field state, so the next one opens fresh, and goes
+                // right after this one.
+                openNewRow(rest = restNext, afterId = newRowAfterId?.let { id })
             },
         )
     }
@@ -410,11 +462,8 @@ fun EditorScreen(
     // ---- delete from the card button ----
     val deleteRow = deleteRowId?.let { id -> workout.rows.firstOrNull { it.id == id } }
     deleteRow?.let { row ->
-        ConfirmDialog(
-            title = "Delete ${row.name.ifBlank { "this exercise" }}?",
-            text = "The exercise is removed from the workout.",
-            confirmLabel = "Delete",
-            destructive = true,
+        DeleteRowDialog(
+            row = row,
             onConfirm = {
                 deleteRowId = null
                 deleteRow(row.id)
@@ -424,10 +473,63 @@ fun EditorScreen(
     }
 }
 
+/** Where a row added after [afterId] goes: right behind it, or at the end without one (or when it is gone). */
+private fun insertionIndex(rows: List<WorkoutRow>, afterId: String?): Int =
+    rows.indexOfFirst { it.id == afterId }.let { if (it < 0) rows.size else it + 1 }
+
+/** A rest in the list: compact, so the exercises around it stay in view. */
 @Composable
-private fun RowCard(
-    row: ExerciseRow,
-    /** 1-based place in the list, shown as "3/12" with [total]. */
+private fun RestCard(
+    rest: WorkoutRow,
+    /** For a rest at the end of the list: when it runs, if at all. */
+    usage: String?,
+    structuralEnabled: Boolean,
+    modifier: Modifier = Modifier,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Card(
+        onClick = onEdit,
+        modifier = modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = ExColors.surface, contentColor = ExColors.text),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            MoveHandle(structuralEnabled)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = "${rest.name} · ${Format.rowDuration(rest)}",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = ExColors.rest,
+                )
+                if (rest.notes.isNotBlank()) {
+                    Text(
+                        text = rest.notes,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ExColors.textDim,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (usage != null) {
+                    Text(text = usage, style = MaterialTheme.typography.bodyMedium, color = ExColors.textDim)
+                }
+            }
+            DeleteButton(label = "Delete rest", enabled = structuralEnabled, onClick = onDelete)
+        }
+    }
+}
+
+@Composable
+private fun ExerciseCard(
+    row: WorkoutRow,
+    /** 1-based place among the exercises, shown as "3/12" with [total]. */
     position: Int,
     total: Int,
     structuralEnabled: Boolean,
@@ -435,6 +537,8 @@ private fun RowCard(
     duplicating: Boolean,
     modifier: Modifier = Modifier,
     onEdit: () -> Unit,
+    /** Add a rest right after this exercise. */
+    onAddRest: () -> Unit,
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -464,7 +568,7 @@ private fun RowCard(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "${Format.rowDuration(row.durationSec)} · ${Format.rowTrigger(row.triggerSec)}",
+                        text = Format.rowDuration(row),
                         style = MaterialTheme.typography.bodyMedium,
                         color = ExColors.textDim,
                     )
@@ -492,16 +596,13 @@ private fun RowCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                    .padding(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Menu,
-                    contentDescription = "Press and hold to move",
-                    tint = if (structuralEnabled) ExColors.textDim else ExColors.textDim.copy(alpha = 0.4f),
-                    modifier = Modifier.padding(start = 12.dp),
-                )
+                MoveHandle(structuralEnabled)
                 Spacer(Modifier.weight(1f))
+                TextButton(onClick = onAddRest, enabled = structuralEnabled) { Text("Add rest") }
+                Spacer(Modifier.width(4.dp))
                 TextButton(onClick = onDuplicate, enabled = structuralEnabled && !duplicating) {
                     if (duplicating) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -510,14 +611,24 @@ private fun RowCard(
                     Text("Duplicate")
                 }
                 Spacer(Modifier.width(4.dp))
-                IconButton(onClick = onDelete, enabled = structuralEnabled) {
-                    Icon(
-                        Icons.Filled.Delete,
-                        contentDescription = "Delete ${row.name}",
-                        tint = if (structuralEnabled) ExColors.danger else ExColors.textDim,
-                    )
-                }
+                DeleteButton(label = "Delete ${row.name}", enabled = structuralEnabled, onClick = onDelete)
             }
         }
+    }
+}
+
+@Composable
+private fun MoveHandle(enabled: Boolean) {
+    Icon(
+        imageVector = Icons.Filled.Menu,
+        contentDescription = "Press and hold to move",
+        tint = if (enabled) ExColors.textDim else ExColors.textDim.copy(alpha = 0.4f),
+    )
+}
+
+@Composable
+private fun DeleteButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    IconButton(onClick = onClick, enabled = enabled) {
+        Icon(Icons.Filled.Delete, contentDescription = label, tint = if (enabled) ExColors.danger else ExColors.textDim)
     }
 }

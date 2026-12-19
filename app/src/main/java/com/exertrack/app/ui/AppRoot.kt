@@ -77,7 +77,7 @@ fun AppRoot(pendingImport: Uri?, onImportConsumed: () -> Unit) {
         val snapshot = AppGraph.repository.currentSnapshot() ?: return@LaunchedEffect
         if (AppGraph.engine.state.value.isActive) return@LaunchedEffect
         val workout = AppGraph.repository.workout(snapshot.workoutId)
-        if (workout == null) {
+        if (workout == null || workout.totalSteps == 0 || !snapshot.canResume) {
             AppGraph.engine.discardSnapshot(snapshot)
         } else {
             resumeOffer = snapshot to workout
@@ -165,7 +165,7 @@ private fun ResumeDialog(
         onDismissRequest = {},
         properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
         title = { Text("Resume ${workout.name}?") },
-        text = { Text("You were at step ${snapshot.stepIndex + 1} of ${workout.totalSteps}.") },
+        text = { Text("You were ${Format.position(workout, snapshot.stepIndex)}.") },
         confirmButton = { TextButton(onClick = onResume) { Text("Resume") } },
         dismissButton = { TextButton(onClick = onDiscard) { Text("Discard", color = ExColors.danger) } },
     )

@@ -10,9 +10,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
-import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.Repository
 import com.exertrack.app.data.Workout
+import com.exertrack.app.data.WorkoutRow
 import com.exertrack.app.engine.SessionState
 import com.exertrack.app.engine.WorkoutEngine
 import com.exertrack.app.io.ParsedTable
@@ -69,27 +69,31 @@ internal class SheetItem(
     var expanded: Boolean by mutableStateOf(false)
 
     /** Why this sheet can never be imported (chooser disabled), or null when it is importable. */
-    val blockedReason: String? = when {
-        table.isEmpty -> "Empty sheet, skipped"
-        table.problemCount > 0 ->
-            "${plural(table.problemCount, "problem")} in this sheet; fix the file and import again"
-        else -> null
-    }
+    val blockedReason: String? = blockedReason(table)
 
     val isBlocked: Boolean get() = blockedReason != null
 
-    /** "12 exercises · 2 warnings", "3 problems", or "empty". */
-    val statusLine: String
-        get() {
-            if (table.isEmpty) return "empty"
-            val parts = ArrayList<String>(3)
-            if (table.exercises.isNotEmpty()) parts += plural(table.exercises.size, "exercise")
-            if (table.problemCount > 0) parts += plural(table.problemCount, "problem")
-            if (table.warningCount > 0) parts += plural(table.warningCount, "warning")
-            return parts.joinToString(" · ")
-        }
+    /** "12 exercises · 11 rests · 2 warnings", "3 problems", or "empty", for a workout with [rounds] rounds. */
+    fun statusLine(rounds: Int): String {
+        if (table.isEmpty) return "empty"
+        val parts = ArrayList<String>(3)
+        val rows = table.rowsFor(rounds)
+        if (rows.isNotEmpty()) parts += Format.rowCounts(rows)
+        if (table.problemCount > 0) parts += plural(table.problemCount, "problem")
+        if (table.warningCount > 0) parts += plural(table.warningCount, "warning")
+        return parts.joinToString(" · ")
+    }
 
-    val headerVerdict: String get() = if (table.hasHeader) "Header row detected" else "No header row"
+    val headerVerdict: String
+        get() = (if (table.hasHeader) "Header row detected" else "No header row") +
+            (if (table.hasTriggers) " · triggers become rests" else "")
+}
+
+private fun blockedReason(table: ParsedTable): String? = when {
+    table.isEmpty -> "Empty sheet, skipped"
+    table.problemCount > 0 -> "${plural(table.problemCount, "problem")} in this sheet; fix the file and import again"
+    table.rows.all { it.row?.isRest == true } -> "No exercises in this sheet, skipped"
+    else -> null
 }
 
 /** The parsed file and its sheets. */
@@ -135,9 +139,8 @@ internal fun buildImportModel(
     val replaceIndex = replaceTarget?.let { sheetIndexFor(it, file) }
     val items = file.tables.mapIndexed { index, table ->
         val defaultName = if (file.isXlsx) table.sheetName.trim().ifEmpty { "Sheet ${index + 1}" } else csvStem
-        val blocked = table.isEmpty || table.problemCount > 0
         val target: ImportTarget = when {
-            blocked -> ImportTarget.Skip
+            blockedReason(table) != null -> ImportTarget.Skip
             replaceTarget != null ->
                 if (index == replaceIndex) ImportTarget.Replace(replaceTarget.id) else ImportTarget.Skip
             else -> {
@@ -198,6 +201,10 @@ internal fun resolveAll(items: List<SheetItem>, workouts: List<Workout>, session
         ResolvedTarget(ImportTarget.Skip, "$name is already replaced by sheet ${first.index + 1}; choose another target")
     }
 }
+
+/** How many rounds the workout [target] writes to has; a rest at the end of the rows only matters between rounds. */
+internal fun roundsOf(target: ImportTarget, workouts: List<Workout>): Int =
+    (target as? ImportTarget.Replace)?.let { replace -> workouts.firstOrNull { it.id == replace.workoutId }?.rounds } ?: 1
 
 /** Label shown in the target chooser for a resolved or chosen target. */
 internal fun targetLabel(target: ImportTarget, workouts: List<Workout>): String = when (target) {
@@ -290,7 +297,7 @@ internal fun applyImport(model: ImportModel, repository: Repository, engine: Wor
     val resolvedAll = resolveAll(model.items, repository.workouts.value, session)
     for ((item, resolved) in model.items.zip(resolvedAll)) {
         val sheet = if (model.isXlsx) item.table.sheetName else null
-        val rows = item.table.exercises
+        val rows = item.table.rowsFor(roundsOf(resolved.target, repository.workouts.value))
         when (val target = resolved.target) {
             ImportTarget.NewWorkout -> {
                 repository.saveWorkout(
@@ -324,19 +331,18 @@ internal fun applyImport(model: ImportModel, repository: Repository, engine: Wor
 /**
  * Re-attach the photos and videos of [oldRows] to [newRows] by exercise name (trimmed,
  * case-insensitive), so a re-import from the spreadsheet keeps what was attached in the app. Each
- * old attachment goes to the first new row with that name that has not taken one yet; old rows
- * without media play no part. Nothing else carries over: the spreadsheet is the source of truth
- * for names, durations, triggers and notes. Media left unmatched is dropped by the repository
+ * old attachment goes to the first new exercise with that name that has not taken one yet; old
+ * rows without media play no part. Nothing else carries over: the spreadsheet is the source of
+ * truth for names, durations, rests and notes. Media left unmatched is dropped by the repository
  * sweep after the save.
  */
-internal fun carryOverMedia(oldRows: List<ExerciseRow>, newRows: List<ExerciseRow>): List<ExerciseRow> {
+internal fun carryOverMedia(oldRows: List<WorkoutRow>, newRows: List<WorkoutRow>): List<WorkoutRow> {
     val unused = oldRows.filter { it.media != null }.toMutableList()
     if (unused.isEmpty()) return newRows
     return newRows.map { row ->
+        if (row.isRest) return@map row
         val key = row.name.trim()
         val i = unused.indexOfFirst { it.name.trim().equals(key, ignoreCase = true) }
         if (i < 0) row else row.copy(media = unused.removeAt(i).media)
     }
 }
-
-internal fun plural(count: Int, noun: String): String = if (count == 1) "1 $noun" else "$count ${noun}s"

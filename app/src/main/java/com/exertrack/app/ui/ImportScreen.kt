@@ -54,10 +54,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.exertrack.app.AppGraph
 import com.exertrack.app.data.Workout
+import com.exertrack.app.data.WorkoutRow
 import com.exertrack.app.io.ParsedRow
 import com.exertrack.app.ui.theme.ExColors
 import kotlinx.coroutines.Dispatchers
@@ -226,9 +228,11 @@ private fun PickPrompt(modifier: Modifier, onPick: () -> Unit) {
         verticalArrangement = Arrangement.Center,
     ) {
         Text(
-            text = "Choose a .xlsx or .csv file.\nColumns: exercise, duration, trigger, notes.",
+            text = "Choose a .xlsx or .csv file.\nColumns: exercise, duration, notes.\n\n" +
+                "A row named Rest is a rest. With a blank duration it lasts until you tap.",
             style = MaterialTheme.typography.bodyLarge,
             color = ExColors.textDim,
+            textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(24.dp))
         Button(onClick = onPick, modifier = Modifier.heightIn(min = 56.dp)) { Text("Pick a file") }
@@ -306,6 +310,7 @@ private fun SheetCard(
     replaceOptions: List<Workout>,
 ) {
     val blocked = item.isBlocked
+    val rounds = roundsOf(resolved.target, workouts)
     var menuOpen by remember { mutableStateOf(false) }
 
     Card(
@@ -330,7 +335,7 @@ private fun SheetCard(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = item.statusLine,
+                        text = item.statusLine(rounds),
                         style = MaterialTheme.typography.bodyMedium,
                         color = when {
                             item.table.problemCount > 0 -> ExColors.danger
@@ -425,15 +430,45 @@ private fun SheetCard(
                     if (item.table.rows.isEmpty()) {
                         Text("No rows.", style = MaterialTheme.typography.bodyMedium, color = ExColors.textDim)
                     }
-                    item.table.rows.forEach { parsed -> PreviewRow(parsed) }
+                    item.table.rows.forEachIndexed { index, parsed ->
+                        PreviewRow(parsed)
+                        // The rest a trigger stands for: after the last row it only comes between rounds.
+                        parsed.restAfter?.takeIf { index < item.table.rows.lastIndex || rounds > 1 }?.let { RestPreviewRow(it, rowNumber = null) }
+                    }
                 }
             }
         }
     }
 }
 
+/** A rest in the preview: one of its own rows, or (without a [rowNumber]) what the trigger above it becomes. */
+@Composable
+private fun RestPreviewRow(rest: WorkoutRow, rowNumber: Int?) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+    ) {
+        Text(
+            text = rowNumber?.toString().orEmpty(),
+            style = MaterialTheme.typography.bodyMedium,
+            color = ExColors.textDim,
+            modifier = Modifier.width(40.dp),
+        )
+        Text(
+            text = "${rest.name} · ${Format.rowDuration(rest)}",
+            style = MaterialTheme.typography.bodyLarge,
+            color = ExColors.rest,
+        )
+    }
+}
+
 @Composable
 private fun PreviewRow(parsed: ParsedRow) {
+    if (parsed.row?.isRest == true && parsed.warning == null && parsed.row.notes.isEmpty()) {
+        RestPreviewRow(parsed.row, parsed.rowNumber)
+        return
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -451,12 +486,12 @@ private fun PreviewRow(parsed: ParsedRow) {
                 Text(
                     text = row.name,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = ExColors.text,
+                    color = if (row.isRest) ExColors.rest else ExColors.text,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${Format.rowDuration(row.durationSec)} · ${Format.rowTrigger(row.triggerSec)}",
+                    text = Format.rowDuration(row),
                     style = MaterialTheme.typography.bodyMedium,
                     color = ExColors.textDim,
                 )

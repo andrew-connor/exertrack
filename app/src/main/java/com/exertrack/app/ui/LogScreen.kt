@@ -392,7 +392,7 @@ private enum class LogExport(val prefix: String, val ext: String, val mime: Stri
 // ---- detail ----
 
 /**
- * One session over the whole screen: date and times, elapsed / paused / active, steps, rounds
+ * One session over the whole screen: date and times, elapsed / paused / active, exercises, rounds
  * and status, the session notes with Save, the exercise notes (tap one to edit it; it is saved
  * at once) and the step-by-step timeline. Sessions logged before timelines existed show a line
  * saying so instead. A running session shows its timeline so far and cannot be deleted here.
@@ -451,7 +451,7 @@ private fun LogDetailView(
                         DetailRow("Elapsed", Format.clock(entry.elapsedSec))
                         DetailRow("Paused", Format.clock(entry.pausedSec))
                         DetailRow("Active", Format.active(entry))
-                        DetailRow("Steps", "${entry.completedSteps}/${entry.totalSteps}")
+                        DetailRow("Exercises", "${entry.completedSteps}/${entry.totalSteps}")
                         DetailRow("Rounds", entry.rounds.toString())
                         DetailRow("Status", statusText(entry))
                         if (running) {
@@ -550,8 +550,13 @@ private fun TimelineRow(segment: Segment, sessionStart: Long, rounds: Int) {
     val minor = segment.kind == SegmentKind.PAUSE || segment.kind == SegmentKind.APP_CLOSED
     val title = buildAnnotatedString {
         withStyle(SpanStyle(color = segmentColor(segment.kind))) { append(segment.kind.label) }
-        append(" · ")
-        append(Format.stepLabel(segment.ref, rounds))
+        if (segment.kind != SegmentKind.REST || !segment.ref.isRest) {
+            append(" · ")
+            append(Format.stepLabel(segment.ref, rounds))
+        } else if (rounds > 1) {
+            // A rest has no name to add to the word "Rest" already there.
+            append(" · Round ${segment.ref.round}")
+        }
     }
     Row(
         modifier = Modifier

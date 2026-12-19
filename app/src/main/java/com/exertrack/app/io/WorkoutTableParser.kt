@@ -1,15 +1,18 @@
 package com.exertrack.app.io
 
-import com.exertrack.app.data.ExerciseRow
+import com.exertrack.app.data.Triggers
+import com.exertrack.app.data.WorkoutRow
 import kotlin.math.roundToLong
 
 /** One parsed spreadsheet row. [row] is null when the row has a blocking [problem]. */
 data class ParsedRow(
     /** 1-based row number in the sheet (header row counted). */
     val rowNumber: Int,
-    val row: ExerciseRow?,
+    val row: WorkoutRow?,
     val problem: String? = null,
     val warning: String? = null,
+    /** In a sheet with the older trigger column: the rest this row's trigger stands for. */
+    val restAfter: WorkoutRow? = null,
 )
 
 data class ParsedTable(
@@ -17,8 +20,13 @@ data class ParsedTable(
     val hasHeader: Boolean,
     /** Data rows only (header and all-blank rows excluded). */
     val rows: List<ParsedRow>,
+    /** True when the sheet has the older trigger column, whose values are turned into rests. */
+    val hasTriggers: Boolean = false,
 ) {
-    val exercises: List<ExerciseRow> get() = rows.mapNotNull { it.row }
+    /** The rows to import into a workout with [rounds] rounds, with the rests that triggers stand for. */
+    fun rowsFor(rounds: Int): List<WorkoutRow> =
+        Triggers.toRows(rows.mapNotNull { parsed -> parsed.row?.let { it to parsed.restAfter } }, rounds)
+
     val problemCount: Int get() = rows.count { it.problem != null }
     val warningCount: Int get() = rows.count { it.warning != null }
     val isEmpty: Boolean get() = rows.isEmpty()
@@ -38,8 +46,10 @@ sealed class TriggerParse {
 }
 
 /**
- * Turns a raw [SheetTable] into exercise rows following the rules in docs/DESIGN.md (columns by
- * position A-D, header detection, duration / trigger grammar, blocking problems vs warnings).
+ * Turns a raw [SheetTable] into workout rows following the rules in docs/DESIGN.md: columns by
+ * position (name, duration, notes), a row named "Rest" is a rest, header detection, duration
+ * grammar, blocking problems vs warnings. Sheets with the older trigger column (name, duration,
+ * trigger, notes) are recognised and their triggers turned into rests.
  */
 object WorkoutTableParser {
     const val MISSING_NAME = "Missing exercise name"
@@ -54,7 +64,8 @@ object WorkoutTableParser {
 
     private val HEADER_NAMES = setOf("exercise", "exercise name", "name")
     private val UNTIMED_WORDS = setOf("", "0", "-", "untimed", "reps")
-    private val MANUAL_WORDS = setOf("", "0", "-", "manual", "m")
+    private val WAIT_WORDS = setOf("manual", "m")
+    private val MANUAL_WORDS = WAIT_WORDS + setOf("", "0", "-")
 
     private const val DECIMAL = """[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)"""
     private val NUMBER = Regex("^($DECIMAL)$")
@@ -69,13 +80,12 @@ object WorkoutTableParser {
         val rows = sheet.rows
         val firstContentIndex = rows.indexOfFirst { row -> !isBlankRow(row) }
         val hasHeader = firstContentIndex >= 0 && looksLikeHeader(rows[firstContentIndex])
-        val parsed = ArrayList<ParsedRow>()
-        rows.forEachIndexed { index, cells ->
-            if (hasHeader && index == firstContentIndex) return@forEachIndexed
-            if (isBlankRow(cells)) return@forEachIndexed
-            parsed.add(parseRow(index + 1, cells))
-        }
-        return ParsedTable(sheet.name, hasHeader, parsed)
+        val header = if (hasHeader) rows[firstContentIndex] else emptyList()
+        val data = rows.withIndex().filter { (index, cells) -> !isBlankRow(cells) && !(hasHeader && index == firstContentIndex) }
+        val hasRests = data.any { (_, cells) -> WorkoutRow.isRestName(cell(cells, 0)) }
+        val hasTriggers = hasTriggerColumn(header, data.map { it.value }, hasRests)
+        val parsed = data.map { (index, cells) -> parseRow(index + 1, cells, hasTriggers, hasRests) }
+        return ParsedTable(sheet.name, hasHeader, parsed, hasTriggers)
     }
 
     /** True when [firstRow] looks like a header row (see DESIGN.md). */
@@ -84,6 +94,21 @@ object WorkoutTableParser {
         if (nameCell in HEADER_NAMES) return true
         val durationCell = cell(firstRow, 1).trim()
         return durationCell.isNotEmpty() && parseDuration(durationCell) is DurationParse.Invalid
+    }
+
+    /**
+     * Whether column C is the older trigger column, with the notes in D, rather than the notes. The
+     * header says so when there is one. Otherwise anything in D does, or a column C of nothing but
+     * numbers and times, unless the sheet already has rows named Rest.
+     */
+    private fun hasTriggerColumn(header: List<String>, data: List<List<String>>, hasRests: Boolean): Boolean {
+        val third = cell(header, 2).lowercase()
+        if ("trigger" in third || "rest" in third) return true
+        if ("note" in third) return false
+        if ("note" in cell(header, 3).lowercase()) return true
+        if (data.any { cell(it, 3).isNotBlank() }) return true
+        val values = data.map { cell(it, 2) }.filter { it.isNotBlank() }
+        return !hasRests && values.isNotEmpty() && values.all { parseTrigger(it) !is TriggerParse.Invalid }
     }
 
     fun parseDuration(text: String): DurationParse {
@@ -105,11 +130,10 @@ object WorkoutTableParser {
 
     // ---- rows ----------------------------------------------------------------------------
 
-    private fun parseRow(rowNumber: Int, cells: List<String>): ParsedRow {
+    private fun parseRow(rowNumber: Int, cells: List<String>, hasTriggers: Boolean, hasRests: Boolean): ParsedRow {
         val name = cell(cells, 0).trim()
         val durationText = cell(cells, 1).trim()
-        val triggerText = cell(cells, 2).trim()
-        val notes = normalizeNotes(cell(cells, 3))
+        val notes = normalizeNotes(cell(cells, if (hasTriggers) 3 else 2))
 
         val problems = ArrayList<String>(3)
         val warnings = ArrayList<String>(2)
@@ -125,23 +149,23 @@ object WorkoutTableParser {
             is DurationParse.Invalid -> problems.add(duration.reason)
         }
 
-        var triggerSec: Int? = null
-        val trigger = analyseTrigger(triggerText)
-        when (val result = trigger.result) {
-            TriggerParse.Manual -> Unit
-            is TriggerParse.Seconds -> triggerSec = result.seconds
-            is TriggerParse.Invalid -> problems.add(result.reason)
+        var restAfter: WorkoutRow? = null
+        if (hasTriggers) {
+            val triggerText = cell(cells, 2).trim()
+            val trigger = analyseTrigger(triggerText)
+            when (val result = trigger.result) {
+                // Blank always meant "wait for a tap", but not in a sheet that spells its rests out.
+                TriggerParse.Manual -> if (!hasRests || triggerText.lowercase() in WAIT_WORDS) restAfter = Triggers.restFor(null)
+                is TriggerParse.Seconds -> restAfter = Triggers.restFor(result.seconds)
+                is TriggerParse.Invalid -> problems.add(result.reason)
+            }
+            trigger.warning?.let { warnings.add(it) }
         }
-        trigger.warning?.let { warnings.add(it) }
 
         val problem = problems.joinToString("; ").ifEmpty { null }
         val warning = warnings.joinToString("; ").ifEmpty { null }
-        val row = if (problem == null) {
-            ExerciseRow(name = name, durationSec = durationSec, triggerSec = triggerSec, notes = notes).normalized()
-        } else {
-            null
-        }
-        return ParsedRow(rowNumber = rowNumber, row = row, problem = problem, warning = warning)
+        val row = if (problem == null) WorkoutRow(name = name, durationSec = durationSec, notes = notes).normalized() else null
+        return ParsedRow(rowNumber = rowNumber, row = row, problem = problem, warning = warning, restAfter = restAfter)
     }
 
     private fun cell(cells: List<String>, index: Int): String = cells.getOrNull(index) ?: ""

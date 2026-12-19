@@ -31,7 +31,7 @@ object Exporters {
     )
 
     /** Header row of [workoutCsv], which is also the layout the importer expects. */
-    val WORKOUT_COLUMNS: List<String> = listOf("Exercise", "Duration (s)", "Trigger (s)", "Notes")
+    val WORKOUT_COLUMNS: List<String> = listOf("Exercise", "Duration (s)", "Notes")
 
     private const val CRLF = "\r\n"
     private val UTF8_BOM = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
@@ -51,15 +51,15 @@ object Exporters {
         listOf(12.0, 24.0, 14.0, 10.0, 12.0, 8.0, 13.0, 24.0, 14.0, 12.0, 11.0, 11.0, 17.0, 40.0, 38.0)
 
     /**
-     * A workout in the import layout: header row `Exercise,Duration (s),Trigger (s),Notes`,
-     * untimed = blank duration, manual = blank trigger, RFC 4180 quoting, CRLF line endings,
-     * UTF-8 with BOM so Excel opens it correctly.
+     * A workout in the import layout: header row `Exercise,Duration (s),Notes`, one row per
+     * exercise or rest (named "Rest") in order, blank duration = until tapped, RFC 4180 quoting,
+     * CRLF line endings, UTF-8 with BOM so Excel opens it correctly.
      */
     fun workoutCsv(workout: Workout): ByteArray {
         val sb = StringBuilder()
         appendCsvRecord(sb, WORKOUT_COLUMNS)
         for (row in workout.rows) {
-            appendCsvRecord(sb, listOf(row.name, secondsOrBlank(row.durationSec), secondsOrBlank(row.triggerSec), row.notes))
+            appendCsvRecord(sb, listOf(row.name, secondsOrBlank(row.durationSec), row.notes))
         }
         return csvBytes(sb)
     }
@@ -123,7 +123,7 @@ object Exporters {
                     segment?.let { Format.isoTime(it.startedAt, entry.zoneId) } ?: "",
                     segment?.let { sinceStartText(it.startedAt - entry.startedAt) } ?: "",
                     row.ref.round.toString(),
-                    row.ref.rowNumber.toString(),
+                    if (row.ref.isRest) "" else row.ref.rowNumber.toString(),
                     row.ref.rowName,
                     segment?.kind?.label ?: NOTE_SEGMENT,
                     segment?.plannedMs?.let { secondsText(it) } ?: "",
@@ -185,7 +185,7 @@ object Exporters {
                 segment?.let { XCell.DateTime(it.startedAt, entry.zoneId, DateStyle.TIME) } ?: XCell.Blank,
                 segment?.let { XCell.Text(sinceStartText(it.startedAt - entry.startedAt)) } ?: XCell.Blank,
                 XCell.Number(row.ref.round.toDouble()),
-                XCell.Number(row.ref.rowNumber.toDouble()),
+                if (row.ref.isRest) XCell.Blank else XCell.Number(row.ref.rowNumber.toDouble()),
                 XCell.Text(row.ref.rowName),
                 XCell.Text(segment?.kind?.label ?: NOTE_SEGMENT),
                 segment?.plannedMs?.let { XCell.Number(seconds(it)) } ?: XCell.Blank,

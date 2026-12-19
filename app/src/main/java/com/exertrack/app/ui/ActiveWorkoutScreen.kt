@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -77,11 +78,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.exertrack.app.AppGraph
-import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.MediaKind
 import com.exertrack.app.data.RowMedia
 import com.exertrack.app.data.SessionDetails
 import com.exertrack.app.data.StepKey
+import com.exertrack.app.data.WorkoutRow
 import com.exertrack.app.engine.Phase
 import com.exertrack.app.engine.SessionState
 import com.exertrack.app.ui.theme.ExColors
@@ -164,7 +165,7 @@ fun ActiveWorkoutScreen(
 
     val rows = state.rows
     val rounds = state.rounds
-    val stepItems = remember(rows.size, rounds) { buildStepItems(rows.size, rounds) }
+    val stepItems = remember(rows.size, rounds, state.totalSteps) { buildStepItems(rows.size, rounds, state.totalSteps) }
     val currentItemIndex = stepItemIndex(state.stepIndex, rows.size, rounds)
     val currentItemIndexState = rememberUpdatedState(currentItemIndex)
 
@@ -402,12 +403,11 @@ fun ActiveWorkoutScreen(
     }
 
     jumpStep?.let { step ->
-        val row = rows.getOrNull(if (rows.isEmpty()) 0 else step % rows.size)
-        val roundText = if (rounds > 1) ", round ${step / rows.size.coerceAtLeast(1) + 1}" else ""
+        val place = state.workout?.let { Format.position(it, step) }.orEmpty()
         ConfirmDialog(
             title = "Start from here?",
-            text = "Go to step ${step + 1}$roundText: ${row?.name ?: ""}. " +
-                if (state.isActive) "Steps already completed stay marked as done." else "This starts the workout at that step.",
+            text = if (state.isActive) "The workout goes on $place. What is already completed stays marked as done."
+                else "The workout starts $place.",
             confirmLabel = "Start",
             onConfirm = {
                 jumpStep = null
@@ -425,7 +425,7 @@ fun ActiveWorkoutScreen(
         if (base != null && row != null) {
             RowEditSheet(
                 row = row,
-                title = "Edit exercise ${rowIndex + 1}/${base.rows.size}",
+                title = if (row.isRest) "Edit rest" else "Edit exercise ${base.exerciseNumber(rowIndex)}/${base.exerciseCount}",
                 onDismiss = { editStep = null },
                 onSave = { edited ->
                     val updatedRows = base.rows.mapIndexed { i, r -> if (i == rowIndex) edited.copy(id = r.id) else r }
@@ -499,20 +499,14 @@ private fun SessionHeader(
     onNote: () -> Unit,
 ) {
     val accent = phaseColor(state)
-    val row = state.currentRow
-    val upNext = state.phase == Phase.LEAD_IN || state.phase == Phase.REST || state.phase == Phase.WAITING
-    val name = when {
-        state.phase == Phase.FINISHED -> state.workout?.name ?: ""
-        else -> row?.name ?: ""
-    }
-    val notes = if (state.phase == Phase.FINISHED) "" else row?.notes.orEmpty()
-    // The picture belongs to the exercise on screen: the first one before Start, the upcoming one
-    // during a lead-in, rest or wait, and the running one during an exercise.
-    val media = when (state.phase) {
-        Phase.FINISHED -> null
-        Phase.IDLE -> state.rows.firstOrNull()?.media
-        else -> row?.media
-    }
+    val upNext = state.phase == Phase.LEAD_IN || state.phase == Phase.REST
+    // Name, notes and picture belong to one exercise: the first one before Start, the one coming
+    // up during a lead-in or rest, and the running one during an exercise.
+    val exercise = state.exerciseRow.takeIf { state.phase != Phase.FINISHED }
+    val name = if (state.phase == Phase.FINISHED) state.workout?.name.orEmpty() else exercise?.name.orEmpty()
+    val notes = exercise?.notes.orEmpty()
+    val media = exercise?.media
+    val restNotes = if (state.phase == Phase.REST) state.currentRow?.notes.orEmpty() else ""
     val workoutNotes = if (state.phase == Phase.IDLE) state.workout?.notes.orEmpty() else ""
 
     Column(
@@ -561,6 +555,19 @@ private fun SessionHeader(
             softWrap = false,
         )
 
+        if (restNotes.isNotBlank()) {
+            Text(
+                text = restNotes,
+                style = MaterialTheme.typography.bodyLarge,
+                color = accent,
+                textAlign = TextAlign.Center,
+                maxLines = if (notesExpanded) Int.MAX_VALUE else 4,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .padding(bottom = 6.dp)
+                    .clickable(onClick = onToggleNotes),
+            )
+        }
         if (upNext) {
             Text("UP NEXT", style = MaterialTheme.typography.labelLarge, color = ExColors.textDim, letterSpacing = 2.sp)
         }
@@ -643,7 +650,6 @@ private fun phaseLabel(state: SessionState): String = when (state.phase) {
     // The exercise is being announced: the GO chime and the clock follow the announcement.
     Phase.EXERCISE -> if (state.announcing) "GET READY" else if (state.isUntimedExercise) "UNTIL DONE" else "GO"
     Phase.REST -> "REST"
-    Phase.WAITING -> "TAP WHEN READY"
     Phase.FINISHED -> "DONE"
 }
 
@@ -651,22 +657,20 @@ private fun phaseColor(state: SessionState): Color = when {
     state.paused && state.isActive -> ExColors.paused
     state.phase == Phase.EXERCISE && state.announcing -> ExColors.waiting
     state.phase == Phase.EXERCISE -> ExColors.go
+    // A rest without a length goes on until the user taps.
+    state.phase == Phase.LEAD_IN || state.isUntimedRest -> ExColors.waiting
     state.phase == Phase.REST -> ExColors.rest
-    state.phase == Phase.LEAD_IN || state.phase == Phase.WAITING -> ExColors.waiting
     else -> ExColors.text
 }
 
 private fun clockText(state: SessionState): String = when (state.phase) {
-    Phase.IDLE -> state.rows.firstOrNull()?.durationSec?.takeIf { it > 0 }?.let { Format.clock(it) } ?: "0:00"
+    Phase.IDLE -> state.exerciseRow?.durationSec?.takeIf { it > 0 }?.let { Format.clock(it) } ?: "0:00"
     Phase.FINISHED -> Format.elapsed(state.totalElapsedMs)
     else -> state.remainingMs?.let { Format.countdown(it) } ?: Format.elapsed(state.phaseElapsedMs)
 }
 
 private fun secondaryLine(state: SessionState): String = when (state.phase) {
-    Phase.IDLE -> {
-        val w = state.workout
-        if (w == null || w.rows.isEmpty()) "" else "${w.totalSteps} steps · ~${Format.shortDuration(w.estimatedSeconds())}"
-    }
+    Phase.IDLE -> state.workout?.takeIf { it.exerciseCount > 0 }?.let(Format::workoutSummary).orEmpty()
     Phase.FINISHED -> "Elapsed ${Format.elapsed(state.totalElapsedMs)}"
     else -> "Elapsed ${Format.elapsed(state.totalElapsedMs)} · ~${Format.shortDuration(state.estimatedRemainingSec())} left"
 }
@@ -691,12 +695,12 @@ private sealed class StepItem(val key: String) {
     class Step(val index: Int, val rowIndex: Int) : StepItem("step-$index")
 }
 
-private fun buildStepItems(rowCount: Int, rounds: Int): List<StepItem> {
-    if (rowCount <= 0) return emptyList()
-    val items = ArrayList<StepItem>(rowCount * rounds + rounds)
-    for (round in 0 until rounds) {
-        if (rounds > 1) items += StepItem.RoundHeader(round)
-        for (rowIndex in 0 until rowCount) items += StepItem.Step(round * rowCount + rowIndex, rowIndex)
+/** Every step the session runs, exercises and rests alike, under a header per round when there are several. */
+private fun buildStepItems(rowCount: Int, rounds: Int, totalSteps: Int): List<StepItem> {
+    val items = ArrayList<StepItem>(totalSteps + rounds)
+    for (step in 0 until totalSteps) {
+        if (rounds > 1 && step % rowCount == 0) items += StepItem.RoundHeader(step / rowCount)
+        items += StepItem.Step(step, step % rowCount)
     }
     return items
 }
@@ -744,7 +748,7 @@ private fun StepList(
                     val row = state.rows.getOrNull(item.rowIndex) ?: return@items
                     val sessionNote = details?.note(StepKey(item.index / rowCount + 1, row.id))?.text.orEmpty()
                     StepRow(
-                        number = item.rowIndex + 1,
+                        number = state.workout?.exerciseNumber(item.rowIndex) ?: 0,
                         row = row,
                         sessionNote = notePreview(sessionNote),
                         isCurrent = highlightCurrent && item.index == state.stepIndex,
@@ -762,8 +766,9 @@ private fun StepList(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun StepRow(
+    /** 1-based position among the exercises; not shown for a rest. */
     number: Int,
-    row: ExerciseRow,
+    row: WorkoutRow,
     /** First line of this step's session note, or blank. */
     sessionNote: String,
     isCurrent: Boolean,
@@ -775,7 +780,7 @@ private fun StepRow(
     val shape = RoundedCornerShape(12.dp)
     val dimmed = isCompleted && !isCurrent
     val background = if (isCurrent) ExColors.surfaceHigh else ExColors.surface
-    val titleColor = if (dimmed) ExColors.done else ExColors.text
+    val titleColor = if (dimmed) ExColors.done else if (row.isRest) ExColors.rest else ExColors.text
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -784,22 +789,25 @@ private fun StepRow(
             .background(background, shape)
             .then(if (isCurrent) Modifier.border(2.dp, accent, shape) else Modifier)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 16.dp, vertical = if (row.isRest) 8.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
             Text(
-                text = "$number. ${row.name}",
+                text = if (row.isRest) "${row.name} · ${Format.rowDuration(row)}" else "$number. ${row.name}",
                 style = MaterialTheme.typography.titleMedium,
                 color = titleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = "${Format.rowDuration(row.durationSec)} · ${Format.rowTrigger(row.triggerSec)}",
-                style = MaterialTheme.typography.bodyMedium,
-                color = ExColors.textDim,
-            )
+            if (!row.isRest) {
+                Text(
+                    text = Format.rowDuration(row),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ExColors.textDim,
+                )
+            }
             if (sessionNote.isNotBlank()) {
                 Text(
                     text = "Note: $sessionNote",
@@ -828,13 +836,13 @@ private fun ControlBar(
 ) {
     val paused = state.paused && state.isActive
     val primaryEnabled = when (state.phase) {
-        Phase.IDLE -> state.rows.isNotEmpty()
+        Phase.IDLE -> state.totalSteps > 0
         Phase.FINISHED -> false
         else -> true
     }
     val primaryContainer = when {
         paused -> ExColors.paused
-        state.phase == Phase.WAITING -> ExColors.waiting
+        state.isUntimedRest -> ExColors.waiting
         else -> ExColors.go
     }
     val shape = RoundedCornerShape(20.dp)
@@ -901,17 +909,12 @@ private fun ControlBar(
 
 private fun primaryLabel(state: SessionState): String = when (state.phase) {
     Phase.IDLE -> "START"
-    Phase.LEAD_IN, Phase.REST -> when {
-        state.paused -> "RESUME"
-        state.announcing -> "START NOW"
-        else -> "PAUSE"
-    }
-    Phase.EXERCISE -> when {
+    Phase.FINISHED -> "FINISHED"
+    Phase.LEAD_IN, Phase.EXERCISE, Phase.REST -> when {
         state.paused -> "RESUME"
         state.announcing -> "START NOW"
         state.isUntimedExercise -> "DONE"
+        state.isUntimedRest -> "START NEXT"
         else -> "PAUSE"
     }
-    Phase.WAITING -> "START NEXT"
-    Phase.FINISHED -> "FINISHED"
 }

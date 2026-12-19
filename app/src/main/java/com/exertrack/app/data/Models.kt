@@ -17,36 +17,56 @@ data class RowMedia(val file: String, val kind: MediaKind) {
     val isPending: Boolean get() = file.startsWith("pending/")
 }
 
-/** One exercise in a workout table. */
-data class ExerciseRow(
+/**
+ * One row of a workout: an exercise, or a rest. Rows run in list order, each one rolling straight
+ * into the next.
+ */
+data class WorkoutRow(
     val id: String = newId(),
     val name: String,
-    /** Seconds; null = untimed (the exercise ends when the user taps Done). */
+    /** Seconds; null = open-ended: it counts up until the user taps (Done for an exercise, Start next for a rest). Never 0. */
     val durationSec: Int? = null,
-    /** Seconds of automatic rest before the next exercise; null = manual trigger (wait for a tap). Never 0. */
-    val triggerSec: Int? = null,
     val notes: String = "",
-    /** Optional photo or video shown while the exercise is pending or running. */
+    /** Optional photo or video shown while the exercise is coming up or running. */
     val media: RowMedia? = null,
+    /** A rest rather than an exercise: always named [REST_NAME], never numbered or counted. */
+    val isRest: Boolean = false,
 ) {
     val isUntimed: Boolean get() = durationSec == null || durationSec <= 0
-    val isManual: Boolean get() = triggerSec == null || triggerSec <= 0
 
-    /** Normalises 0 / negative values to null so the rest of the app can rely on null == untimed/manual. */
-    fun normalized(): ExerciseRow = copy(
-        name = name.trim(),
-        durationSec = durationSec?.takeIf { it > 0 },
-        triggerSec = triggerSec?.takeIf { it > 0 },
-    )
+    /**
+     * Trims the name, turns a 0 or negative duration into null so the rest of the app can rely on
+     * null == untimed, and makes any row named "Rest" a rest, so the name means the same in a
+     * spreadsheet and in the app. (With a photo or video attached it stays an exercise: a rest
+     * has nowhere to show it.)
+     */
+    fun normalized(): WorkoutRow {
+        val rest = isRest || (media == null && isRestName(name))
+        return copy(
+            name = if (rest) REST_NAME else name.trim(),
+            durationSec = durationSec?.takeIf { it > 0 },
+            isRest = rest,
+        )
+    }
+
+    companion object {
+        const val REST_NAME = "Rest"
+
+        /** True for the one name that means a rest: "Rest", in any case ("Rest-pause curls" is an exercise). */
+        fun isRestName(name: String): Boolean = name.trim().equals(REST_NAME, ignoreCase = true)
+
+        fun rest(durationSec: Int?, notes: String = "", id: String = newId()): WorkoutRow =
+            WorkoutRow(id = id, name = REST_NAME, durationSec = durationSec, notes = notes, isRest = true)
+    }
 }
 
 data class Workout(
     val id: String = newId(),
     val name: String,
-    val rows: List<ExerciseRow>,
+    val rows: List<WorkoutRow>,
     /** How many times the whole row list is performed. Always >= 1. */
     val rounds: Int = 1,
-    /** "Get ready" countdown after Start and after each manual advance. 0 disables. */
+    /** "Get ready" countdown before the exercise a session starts at or jumps to. 0 disables. */
     val leadInSec: Int = 3,
     /** Free text about the workout as a whole (shown before starting and from the timer's menu). */
     val notes: String = "",
@@ -58,22 +78,34 @@ data class Workout(
     /** Sheet name inside that spreadsheet (null for CSV). */
     val sourceSheet: String? = null,
 ) {
-    val totalSteps: Int get() = rows.size * rounds
+    /** Exercises in the list; rests are not counted. */
+    val exerciseCount: Int get() = rows.count { !it.isRest }
+
+    /** Exercises over all rounds: what the log counts as completed out of. */
+    val totalExercises: Int get() = exerciseCount * rounds
 
     /**
-     * Sum of timed durations and automatic rests over all rounds. Manual waits and untimed
-     * rows contribute nothing. Used for the "~24 min" estimate on the home screen.
+     * How many steps, (round, row) pairs, a session runs: every row in every round except rests at
+     * the very end, which nothing follows. A rest at the end of the list therefore runs between
+     * rounds only. 0 when there is no exercise.
+     */
+    val totalSteps: Int get() = if (exerciseCount == 0) 0 else rows.size * rounds - rows.takeLastWhile { it.isRest }.size
+
+    /** 1-based position of the row at [rowIndex] among the exercises; 0 for a rest. */
+    fun exerciseNumber(rowIndex: Int): Int =
+        if (rowIndex !in rows.indices || rows[rowIndex].isRest) 0 else rows.take(rowIndex + 1).count { !it.isRest }
+
+    /** The first exercise at or after [step]: the step itself, or the exercise a rest leads into. Null when there is none. */
+    fun exerciseStepFrom(step: Int): Int? = (step.coerceAtLeast(0) until totalSteps).firstOrNull { !rows[it % rows.size].isRest }
+
+    /**
+     * Sum of the timed exercises and rests a session runs. Untimed rows contribute nothing. Used
+     * for the "~24 min" estimate on the home screen.
      */
     fun estimatedSeconds(): Int {
-        if (rows.isEmpty()) return 0
-        var perRound = 0
-        rows.forEachIndexed { i, row ->
-            perRound += row.durationSec ?: 0
-            // the last row's trigger only applies between rounds, never after the final step
-            perRound += row.triggerSec ?: 0
-        }
-        val total = perRound * rounds - (rows.last().triggerSec ?: 0)
-        return maxOf(0, total)
+        if (totalSteps == 0) return 0
+        val lastRests = rows.takeLastWhile { it.isRest }.sumOf { it.durationSec ?: 0 }
+        return rows.sumOf { it.durationSec ?: 0 } * rounds - lastRests
     }
 }
 
@@ -94,6 +126,7 @@ data class LogEntry(
     /** Wall-clock seconds from start to finish, including pauses. */
     val elapsedSec: Int = 0,
     val pausedSec: Int = 0,
+    /** Exercises completed, over all rounds. Rests are never counted here or in the next two. */
     val completedSteps: Int = 0,
     val totalSteps: Int,
     val rounds: Int,
@@ -110,6 +143,7 @@ enum class SegmentKind(val label: String) {
     ANNOUNCE("Announcement"),
     EXERCISE("Exercise"),
     REST("Rest"),
+    /** Waiting for a tap between exercises. Only in older sessions; an untimed rest does this now. */
     WAIT("Waiting"),
     PAUSE("Paused"),
     /** The app was closed (or killed) mid-session; runs from the last save until the session was resumed. */
@@ -123,7 +157,7 @@ enum class SegmentEnd(val label: String) {
     SKIP("Skipped"),
     BACK("Back"),
     JUMP("Start from here"),
-    /** The big button: start the next exercise from a wait, or cut an announcement short. */
+    /** The big button: end an untimed rest, or cut an announcement short. */
     TAP("Tapped"),
     SPOKEN("Finished speaking"),
     TIMEOUT("Speech timed out"),
@@ -135,25 +169,29 @@ enum class SegmentEnd(val label: String) {
     REOPENED("Reopened"),
 }
 
-/** One (round, exercise) of a session, with the exercise's name and position when it ran. */
+/** One (round, row) of a session, with the row's name and position when it ran. */
 data class StepRef(
     /** 1-based. */
     val round: Int,
     val rowId: String,
     val rowName: String,
-    /** 1-based position of the exercise in the workout. */
+    /** 1-based position among the workout's exercises; 0 for a rest. */
     val rowNumber: Int,
 ) {
     val key: StepKey get() = StepKey(round, rowId)
+    val isRest: Boolean get() = rowNumber <= 0
 }
 
-/** Identifies one exercise in one round, stable even if the workout's rows are reordered mid-session. */
+/** Identifies one row in one round, stable even if the workout's rows are reordered mid-session. */
 data class StepKey(val round: Int, val rowId: String)
 
-/** One stretch of a session: a get-ready countdown, an announcement, an exercise, a rest, a wait or a pause. */
+/** One stretch of a session: a get-ready countdown, an announcement, an exercise, a rest or a pause. */
 data class Segment(
     val kind: SegmentKind,
-    /** 0-based step. Rests, waits, get-readys and announcements belong to the step they lead into. */
+    /**
+     * 0-based step the stretch belongs to: the row running, announced, paused or about to start.
+     * In sessions from before rests were rows, a rest or wait belongs to the exercise it leads into.
+     */
     val step: Int,
     val ref: StepRef,
     /** Epoch ms. */

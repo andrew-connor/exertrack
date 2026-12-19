@@ -27,7 +27,8 @@ import java.util.zip.ZipOutputStream
  * Whole-app backup: a zip holding `backup.json` (workouts, log, session details and settings in
  * one JSON document) plus `media/<file>` for every photo or video an exercise references. The
  * plain JSON document on its own is the backup format of earlier versions and still restores;
- * backups from before session details existed simply have none.
+ * backups from before session details existed simply have none, and triggers in backups from
+ * before rests were rows become rests.
  *
  * Only java.io and java.util.zip are used here so the format can be unit-tested on the JVM.
  */
@@ -59,6 +60,7 @@ object Backup {
             .put("app", "Exertrack")
             .put("schemaVersion", Json.SCHEMA_VERSION)
             .put("orderVersion", Json.MANUAL_ORDER_VERSION)
+            .put("restRowsVersion", Json.REST_ROWS_VERSION)
             .put("exportedAt", exportedAt)
             .put("workouts", JSONArray().apply { workouts.forEach { put(Json.workout(it)) } })
             .put("log", JSONArray().apply { log.forEach { put(Json.logEntry(it)) } })
@@ -70,7 +72,8 @@ object Backup {
     fun parse(text: String): Data {
         val o = runCatching { JSONObject(text) }.getOrElse { throw IllegalArgumentException("Not a JSON file") }
         if (o.optString("app") != "Exertrack" || !o.has("workouts")) throw IllegalArgumentException("Not an Exertrack backup file")
-        val workouts = o.getJSONArray("workouts").let { arr -> (0 until arr.length()).map { Json.workout(arr.getJSONObject(it)) } }
+        val restRows = Json.hasRestRows(o)
+        val workouts = o.getJSONArray("workouts").let { arr -> (0 until arr.length()).map { Json.workout(arr.getJSONObject(it), restRows) } }
         val log = o.optJSONArray("log")?.let { arr -> (0 until arr.length()).map { Json.logEntry(arr.getJSONObject(it)) } } ?: emptyList()
         val settings = o.optJSONObject("settings")?.let { Json.settings(it) } ?: Settings()
         // Older backups have no "details"; an entry that cannot be read is skipped so the rest still restore.

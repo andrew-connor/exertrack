@@ -1,6 +1,5 @@
 package com.exertrack.app.io
 
-import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.LogEntry
 import com.exertrack.app.data.Segment
 import com.exertrack.app.data.SegmentEnd
@@ -10,6 +9,7 @@ import com.exertrack.app.data.SessionStatus
 import com.exertrack.app.data.StepNote
 import com.exertrack.app.data.StepRef
 import com.exertrack.app.data.Workout
+import com.exertrack.app.data.WorkoutRow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -80,9 +80,12 @@ class ExportersTest {
         id = "wk-1",
         name = "Morning circuit",
         rows = listOf(
-            ExerciseRow(name = "Jumping jacks", durationSec = 40, triggerSec = 15, notes = "Warm-up pace"),
-            ExerciseRow(name = "Push-ups", durationSec = null, triggerSec = null, notes = "10 reps"),
-            ExerciseRow(name = "Plank, side", durationSec = 30, triggerSec = null, notes = "Say \"hold\"\nthen switch"),
+            WorkoutRow(name = "Jumping jacks", durationSec = 40, notes = "Warm-up pace"),
+            WorkoutRow.rest(15),
+            WorkoutRow(name = "Push-ups", durationSec = null, notes = "10 reps"),
+            WorkoutRow.rest(null, notes = "Shake it out"),
+            WorkoutRow(name = "Plank, side", durationSec = 30, notes = "Say \"hold\"\nthen switch"),
+            WorkoutRow.rest(60),
         ),
         rounds = 2,
         leadInSec = 3,
@@ -108,7 +111,8 @@ class ExportersTest {
 
     /**
      * The completed session: jumping jacks run twice in round 1 (Back after a pause), an untimed
-     * push-up set, a long wait, round 2 cut short, and a note on an exercise that never ran.
+     * push-up set, a long wait, round 2 cut short, and a note on an exercise that never ran. It
+     * ran before rests were rows, so its rest and wait belong to the exercise after them.
      */
     private fun completedDetails(): SessionDetails {
         val t = completedEntry().startedAt
@@ -265,22 +269,42 @@ class ExportersTest {
     @Test
     fun workoutCsvFirstTwoLinesMatchTheImportLayout() {
         val lines = records(textAfterBom(Exporters.workoutCsv(sampleWorkout())))
-        assertEquals("Exercise,Duration (s),Trigger (s),Notes", lines[0])
-        assertEquals("Jumping jacks,40,15,Warm-up pace", lines[1])
+        assertEquals("Exercise,Duration (s),Notes", lines[0])
+        assertEquals("Jumping jacks,40,Warm-up pace", lines[1])
     }
 
     @Test
-    fun workoutCsvLeavesUntimedAndManualBlankAndQuotesSpecialFields() {
+    fun workoutCsvWritesRestsAsRowsLeavesOpenEndedOnesBlankAndQuotesSpecialFields() {
         val lines = records(textAfterBom(Exporters.workoutCsv(sampleWorkout())))
-        assertEquals(4, lines.size)
-        assertEquals("Push-ups,,,10 reps", lines[2])
-        assertEquals("\"Plank, side\",30,,\"Say \"\"hold\"\"\nthen switch\"", lines[3])
+        assertEquals(7, lines.size)
+        assertEquals("Rest,15,", lines[2])
+        assertEquals("Push-ups,,10 reps", lines[3])
+        assertEquals("Rest,,Shake it out", lines[4])
+        assertEquals("\"Plank, side\",30,\"Say \"\"hold\"\"\nthen switch\"", lines[5])
+        assertEquals("Rest,60,", lines[6])
+    }
+
+    @Test
+    fun workoutCsvImportsAsTheSameRows() {
+        fun reimported(workout: Workout): List<WorkoutRow> {
+            val sheet = SpreadsheetImport.readAll(Exporters.workoutCsv(workout), "Morning circuit.csv").single()
+            val table = WorkoutTableParser.parse(sheet)
+            assertTrue(table.hasHeader)
+            assertFalse(table.hasTriggers)
+            assertEquals(0, table.problemCount + table.warningCount)
+            return table.rowsFor(1).map { it.copy(id = "") }
+        }
+        val workout = sampleWorkout()
+        assertEquals(workout.rows.map { it.copy(id = "") }, reimported(workout))
+        // Notes that are only numbers stay notes.
+        val numbers = workout.copy(rows = listOf(WorkoutRow(name = "Squats", durationSec = 40, notes = "20"), WorkoutRow(name = "Dips", notes = "15")))
+        assertEquals(numbers.rows.map { it.copy(id = "") }, reimported(numbers))
     }
 
     @Test
     fun workoutCsvOfAnEmptyWorkoutIsJustTheHeader() {
         val text = textAfterBom(Exporters.workoutCsv(sampleWorkout().copy(rows = emptyList())))
-        assertEquals("Exercise,Duration (s),Trigger (s),Notes\r\n", text)
+        assertEquals("Exercise,Duration (s),Notes\r\n", text)
     }
 
     // ---- CSV quoting ----
@@ -327,6 +351,31 @@ class ExportersTest {
         )
         // the only bare line feed is the one inside the quoted note
         assertEquals(1, text.replace("\r\n", "").count { it == '\n' })
+    }
+
+    @Test
+    fun detailsListARestUnderItsOwnNameWithoutAnExerciseNumber() {
+        val t = completedEntry().startedAt
+        val rest = StepRef(round = 2, rowId = "r9", rowName = "Rest", rowNumber = 0)
+        val details = mapOf(
+            "sess-1" to SessionDetails(
+                sessionId = "sess-1",
+                segments = listOf(
+                    segment(SegmentKind.EXERCISE, jacks2, t, t + 40_000, 40_000, 40_000, endedBy = SegmentEnd.TIMER),
+                    segment(SegmentKind.REST, rest, t + 40_000, t + 55_000, null, 15_000, endedBy = SegmentEnd.TAP),
+                ),
+            ),
+        )
+        val lines = records(textAfterBom(Exporters.logDetailsCsv(listOf(completedEntry()), details)))
+        val session = "2026-09-14,Morning circuit,06:30:00"
+        assertEquals("$session,06:30:00,0:00:00,2,1,Jumping jacks,Exercise,40.0,40.0,0.0,Time up,,sess-1", lines[1])
+        assertEquals("$session,06:30:40,0:00:40,2,,Rest,Rest,,15.0,0.0,Tapped,,sess-1", lines[2])
+
+        val sheet = parse(unzip(Exporters.logXlsx(listOf(completedEntry()), details)).getValue("xl/worksheets/sheet2.xml"))
+        assertEquals("1", sheet.row(2).numberAt("G2"))
+        assertNull(sheet.row(3).cell("G3"))
+        assertEquals("Rest", sheet.row(3).textAt("H3"))
+        assertEquals("Rest", sheet.row(3).textAt("I3"))
     }
 
     @Test

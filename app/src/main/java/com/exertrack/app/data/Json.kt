@@ -9,23 +9,31 @@ import org.json.JSONObject
 object Json {
     const val SCHEMA_VERSION = 1
 
+    /**
+     * Marks a document whose rests are rows of their own. In older ones each exercise carried a
+     * "trigger" for the next one instead, which is turned into rows while reading (see [Triggers]).
+     */
+    const val REST_ROWS_VERSION = 1
+
+    fun hasRestRows(o: JSONObject): Boolean = o.optInt("restRowsVersion", 0) >= REST_ROWS_VERSION
+
     // ---- rows / workouts ----
 
-    fun row(r: ExerciseRow): JSONObject = JSONObject()
+    fun row(r: WorkoutRow): JSONObject = JSONObject()
         .put("id", r.id)
         .put("name", r.name)
+        .put("rest", r.isRest)
         .put("durationSec", r.durationSec ?: JSONObject.NULL)
-        .put("triggerSec", r.triggerSec ?: JSONObject.NULL)
         .put("notes", r.notes)
         .put("media", r.media?.let { media(it) } ?: JSONObject.NULL)
 
-    fun row(o: JSONObject): ExerciseRow = ExerciseRow(
+    fun row(o: JSONObject): WorkoutRow = WorkoutRow(
         id = o.optString("id").ifEmpty { newId() },
         name = o.optString("name"),
         durationSec = intOrNull(o, "durationSec"),
-        triggerSec = intOrNull(o, "triggerSec"),
         notes = o.optString("notes"),
         media = o.optJSONObject("media")?.let { media(it) },
+        isRest = o.optBoolean("rest", false),
     ).normalized()
 
     fun media(m: RowMedia): JSONObject = JSONObject()
@@ -52,13 +60,19 @@ object Json {
         .put("sourceUri", w.sourceUri ?: JSONObject.NULL)
         .put("sourceSheet", w.sourceSheet ?: JSONObject.NULL)
 
-    fun workout(o: JSONObject): Workout {
-        val rows = o.optJSONArray("rows")?.let { arr -> (0 until arr.length()).map { row(arr.getJSONObject(it)) } } ?: emptyList()
+    /** [restRows] is false for a workout out of a document from before rests were rows ([hasRestRows]). */
+    fun workout(o: JSONObject, restRows: Boolean = true): Workout {
+        val rounds = o.optInt("rounds", 1).coerceIn(1, Repository.MAX_ROUNDS)
+        val items = o.optJSONArray("rows")?.let { arr -> (0 until arr.length()).map { arr.getJSONObject(it) } } ?: emptyList()
         return Workout(
             id = o.optString("id").ifEmpty { newId() },
             name = o.optString("name").ifEmpty { "Untitled workout" },
-            rows = rows,
-            rounds = o.optInt("rounds", 1).coerceIn(1, Repository.MAX_ROUNDS),
+            rows = if (restRows) {
+                items.map { row(it) }
+            } else {
+                Triggers.toRows(items.map { row(it) to Triggers.restFor(intOrNull(it, "triggerSec")) }, rounds)
+            },
+            rounds = rounds,
             leadInSec = o.optInt("leadInSec", 3).coerceIn(0, Repository.MAX_LEAD_IN_SEC),
             notes = o.optString("notes"),
             createdAt = o.optLong("createdAt", 0L),
@@ -75,22 +89,33 @@ object Json {
     fun workoutsDocument(list: List<Workout>): String = JSONObject()
         .put("schemaVersion", SCHEMA_VERSION)
         .put("orderVersion", MANUAL_ORDER_VERSION)
+        .put("restRowsVersion", REST_ROWS_VERSION)
         .put("workouts", JSONArray().apply { list.forEach { put(workout(it)) } })
         .toString(2)
 
     fun parseWorkoutsDocument(text: String): List<Workout> = parseWorkoutsFile(text).workouts
 
-    /** [complete] is false when part of the file could not be read (the caller keeps a copy of it). */
-    data class WorkoutsFile(val workouts: List<Workout>, val manuallyOrdered: Boolean, val complete: Boolean = true)
+    /**
+     * [complete] is false when part of the file could not be read, and [converted] is true when its
+     * triggers were turned into rests just now. Either way the caller keeps a copy of the file.
+     */
+    data class WorkoutsFile(
+        val workouts: List<Workout>,
+        val manuallyOrdered: Boolean,
+        val complete: Boolean = true,
+        val converted: Boolean = false,
+    )
 
     fun parseWorkoutsFile(text: String): WorkoutsFile {
         val o = JSONObject(text)
         val arr = o.optJSONArray("workouts")
-        val workouts = objects(arr).map { workout(it) }
+        val restRows = hasRestRows(o)
+        val workouts = objects(arr).map { workout(it, restRows) }
         return WorkoutsFile(
             workouts,
             manuallyOrdered = o.optInt("orderVersion", 0) >= MANUAL_ORDER_VERSION,
             complete = arr != null && workouts.size == arr.length(),
+            converted = !restRows,
         )
     }
 
@@ -245,6 +270,7 @@ object Json {
 
     fun snapshot(s: SessionSnapshot): JSONObject = JSONObject()
         .put("schemaVersion", SCHEMA_VERSION)
+        .put("restRowsVersion", REST_ROWS_VERSION)
         .put("sessionId", s.sessionId)
         .put("workoutId", s.workoutId)
         .put("phase", s.phase.name)
@@ -258,10 +284,13 @@ object Json {
 
     fun snapshot(o: JSONObject): SessionSnapshot {
         val steps = o.optJSONArray("completedSteps")?.let { arr -> (0 until arr.length()).map { arr.getInt(it) } } ?: emptyList()
+        // A session left over from before rests were rows counted its steps without them, so it
+        // cannot be picked up again. As IDLE it is not offered for resuming, only closed in the log.
+        val phase = if (hasRestRows(o)) runCatching { Phase.valueOf(o.optString("phase")) }.getOrDefault(Phase.IDLE) else Phase.IDLE
         return SessionSnapshot(
             sessionId = o.getString("sessionId"),
             workoutId = o.getString("workoutId"),
-            phase = Phase.valueOf(o.getString("phase")),
+            phase = phase,
             stepIndex = o.optInt("stepIndex", 0),
             remainingMs = longOrNull(o, "remainingMs"),
             phaseElapsedMs = o.optLong("phaseElapsedMs", 0L),

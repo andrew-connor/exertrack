@@ -1,6 +1,5 @@
 package com.exertrack.app.engine
 
-import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.LogEntry
 import com.exertrack.app.data.Segment
 import com.exertrack.app.data.SegmentEnd
@@ -9,6 +8,7 @@ import com.exertrack.app.data.SessionDetails
 import com.exertrack.app.data.SessionStatus
 import com.exertrack.app.data.Settings
 import com.exertrack.app.data.Workout
+import com.exertrack.app.data.WorkoutRow
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
@@ -73,14 +73,17 @@ class TimelineTest {
         runCurrent()
     }
 
-    private fun workout(rounds: Int = 1, leadIn: Int = 3, rows: List<ExerciseRow> = defaultRows) = Workout(
+    private fun workout(rounds: Int = 1, leadIn: Int = 3, rows: List<WorkoutRow> = defaultRows) = Workout(
         id = "w1", name = "Test", rows = rows, rounds = rounds, leadInSec = leadIn, createdAt = 0, updatedAt = 0,
     )
 
+    /** Steps 0 to 4 of a round: an exercise, a timed rest, an untimed exercise, a rest until tapped, an exercise. */
     private val defaultRows = listOf(
-        ExerciseRow(id = "a", name = "Push-ups", durationSec = 40, triggerSec = 15),
-        ExerciseRow(id = "b", name = "Plank", durationSec = null, triggerSec = null),
-        ExerciseRow(id = "c", name = "Squats", durationSec = 10, triggerSec = null),
+        WorkoutRow(id = "a", name = "Push-ups", durationSec = 40),
+        WorkoutRow.rest(15, id = "r1"),
+        WorkoutRow(id = "b", name = "Plank"),
+        WorkoutRow.rest(null, id = "r2"),
+        WorkoutRow(id = "c", name = "Squats", durationSec = 10),
     )
 
     /** kind, ended by, active ms, paused ms, planned ms, step */
@@ -115,12 +118,13 @@ class TimelineTest {
         assertEquals(Phase.EXERCISE, h.state.phase)
         assertEquals("b", h.state.noteTarget?.rowId)
         advance(7_300)
-        h.engine.primaryTap() // Done -> manual wait
-        assertEquals(Phase.WAITING, h.state.phase)
+        h.engine.primaryTap() // Done -> rest until tapped
+        assertEquals(Phase.REST, h.state.phase)
         advance(4_000)
-        h.engine.primaryTap() // start next -> lead-in for Squats, announced
+        h.engine.primaryTap() // start next -> Squats, announced
+        assertEquals("b", h.state.noteTarget?.rowId) // Squats has not begun yet
         advance(1_000)
-        h.engine.skip() // skips the lead-in (and its announcement)
+        h.engine.primaryTap() // cuts the announcement short
         assertEquals(Phase.EXERCISE, h.state.phase)
         assertEquals("c", h.state.noteTarget?.rowId)
         advance(10_000) // last exercise ends -> finished
@@ -136,10 +140,10 @@ class TimelineTest {
                 listOf(SegmentKind.PAUSE, SegmentEnd.RESUMED, 5_000L, 0L, null, 0),
                 listOf(SegmentKind.ANNOUNCE, SegmentEnd.SPOKEN, 2_000L, 0L, null, 1),
                 listOf(SegmentKind.REST, SegmentEnd.TIMER, 15_000L, 0L, 15_000L, 1),
-                listOf(SegmentKind.EXERCISE, SegmentEnd.DONE, 7_300L, 0L, null, 1),
-                listOf(SegmentKind.WAIT, SegmentEnd.TAP, 4_000L, 0L, null, 2),
-                listOf(SegmentKind.ANNOUNCE, SegmentEnd.SKIP, 1_000L, 0L, null, 2),
-                listOf(SegmentKind.EXERCISE, SegmentEnd.TIMER, 10_000L, 0L, 10_000L, 2),
+                listOf(SegmentKind.EXERCISE, SegmentEnd.DONE, 7_300L, 0L, null, 2),
+                listOf(SegmentKind.REST, SegmentEnd.TAP, 4_000L, 0L, null, 3),
+                listOf(SegmentKind.ANNOUNCE, SegmentEnd.TAP, 1_000L, 0L, null, 4),
+                listOf(SegmentKind.EXERCISE, SegmentEnd.TIMER, 10_000L, 0L, 10_000L, 4),
             ),
             segments.map { it.summary() },
         )
@@ -154,6 +158,10 @@ class TimelineTest {
         // the names and positions are recorded with each segment
         assertEquals(listOf("Push-ups", "Plank", "Squats"), segments.filter { it.kind == SegmentKind.EXERCISE }.map { it.ref.rowName })
         assertEquals(listOf(1, 2, 3), segments.filter { it.kind == SegmentKind.EXERCISE }.map { it.ref.rowNumber })
+        // a rest is recorded as a row of its own, without a number
+        val rests = segments.filter { it.kind == SegmentKind.REST }.map { it.ref }
+        assertEquals(listOf("r1", "r2"), rests.map { it.rowId })
+        assertTrue(rests.all { it.isRest && it.rowName == "Rest" && it.rowNumber == 0 })
         assertEquals(SessionStatus.COMPLETED, h.store.log[id]?.status)
     }
 
@@ -167,7 +175,7 @@ class TimelineTest {
         advance(5_000)
         h.engine.back() // from Push-ups back to its own lead-in
         advance(1_000)
-        h.engine.jumpTo(5) // round 2, Squats
+        h.engine.jumpTo(9) // round 2, Squats
         advance(3_000)
         advance(2_000)
         h.engine.endSession(keepLog = true)
@@ -178,8 +186,8 @@ class TimelineTest {
                 listOf(SegmentKind.LEAD_IN, SegmentEnd.TIMER, 3_000L, 0L, 3_000L, 0),
                 listOf(SegmentKind.EXERCISE, SegmentEnd.BACK, 5_000L, 0L, 40_000L, 0),
                 listOf(SegmentKind.LEAD_IN, SegmentEnd.JUMP, 1_000L, 0L, 3_000L, 0),
-                listOf(SegmentKind.LEAD_IN, SegmentEnd.TIMER, 3_000L, 0L, 3_000L, 5),
-                listOf(SegmentKind.EXERCISE, SegmentEnd.ENDED, 2_000L, 0L, 10_000L, 5),
+                listOf(SegmentKind.LEAD_IN, SegmentEnd.TIMER, 3_000L, 0L, 3_000L, 9),
+                listOf(SegmentKind.EXERCISE, SegmentEnd.ENDED, 2_000L, 0L, 10_000L, 9),
             ),
             segments.map { it.summary() },
         )
@@ -365,7 +373,7 @@ class TimelineTest {
         h2.engine.restore(snap, w)
         h2.engine.resume()
         fun open() = h2.store.details[id]!!.segments.last()
-        h2.engine.updateWorkout(w.copy(rows = defaultRows.mapIndexed { i, r -> if (i == 1) r.copy(notes = "edited") else r }))
+        h2.engine.updateWorkout(w.copy(rows = defaultRows.mapIndexed { i, r -> if (i == 2) r.copy(notes = "edited") else r }))
         advance(1_000)
         assertEquals(30_000L, open().plannedMs) // a notes edit changes nothing
         h2.engine.updateWorkout(w.copy(rows = defaultRows.mapIndexed { i, r -> if (i == 0) r.copy(durationSec = 50) else r }))

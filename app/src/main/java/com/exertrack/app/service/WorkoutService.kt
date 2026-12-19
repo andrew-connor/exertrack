@@ -74,7 +74,6 @@ class WorkoutService : Service() {
         val pausedRemainingSec: Int,
         val rowName: String?,
         val durationSec: Int?,
-        val restSec: Int?,
         val totalSteps: Int,
         val rounds: Int,
     )
@@ -194,9 +193,8 @@ class WorkoutService : Service() {
         announcing = state.announcing,
         stepIndex = state.stepIndex,
         pausedRemainingSec = if (state.paused) state.remainingSec else -1,
-        rowName = state.currentRow?.name,
+        rowName = state.exerciseRow?.name,
         durationSec = state.currentRow?.durationSec,
-        restSec = state.previousRow?.triggerSec,
         totalSteps = state.totalSteps,
         rounds = state.rounds,
     )
@@ -258,10 +256,10 @@ class WorkoutService : Service() {
     }
 
     private fun buildNotification(state: SessionState): Notification {
-        val row = state.currentRow
-        val name = row?.name?.takeIf { it.isNotBlank() } ?: state.workout?.name?.takeIf { it.isNotBlank() } ?: "Workout"
+        // The exercise that runs, or the one a rest or the "get ready" leads into.
+        val name = state.exerciseRow?.name?.takeIf { it.isNotBlank() } ?: state.workout?.name?.takeIf { it.isNotBlank() } ?: "Workout"
         val title = when (state.phase) {
-            Phase.REST, Phase.WAITING, Phase.LEAD_IN -> "Next: $name"
+            Phase.REST, Phase.LEAD_IN -> "Next: $name"
             else -> name
         }
         val remaining = state.remainingMs
@@ -300,7 +298,7 @@ class WorkoutService : Service() {
                 .setChronometerCountDown(true)
                 .setWhen(now + remaining)
                 .setShowWhen(true)
-            state.phase == Phase.WAITING || state.isUntimedExercise -> builder
+            state.isUntimedRest || state.isUntimedExercise -> builder
                 .setUsesChronometer(true)
                 .setChronometerCountDown(false)
                 .setWhen(now - state.phaseElapsedMs)
@@ -317,14 +315,13 @@ class WorkoutService : Service() {
     private fun phaseWord(state: SessionState): String = when (state.phase) {
         Phase.LEAD_IN -> "Get ready"
         Phase.EXERCISE -> "Exercise"
-        Phase.REST -> "Rest"
-        Phase.WAITING -> "Tap when ready"
+        Phase.REST -> if (state.isUntimedRest) "Rest, tap when ready" else "Rest"
         Phase.IDLE -> "Ready"
         Phase.FINISHED -> "Finished"
     }
 
     private fun primaryLabel(state: SessionState): String = when {
-        state.phase == Phase.WAITING -> "Start next"
+        state.isUntimedRest -> "Start next"
         state.announcing && !state.paused -> "Start now"
         state.isUntimedExercise -> "Done"
         state.paused -> "Resume"

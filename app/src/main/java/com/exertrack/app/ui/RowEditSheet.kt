@@ -48,10 +48,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import com.exertrack.app.AppGraph
-import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.MediaFiles
 import com.exertrack.app.data.MediaKind
 import com.exertrack.app.data.RowMedia
+import com.exertrack.app.data.WorkoutRow
 import com.exertrack.app.ui.theme.ExColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -60,26 +60,26 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Bottom sheet editing one exercise: name, duration (seconds or m:ss; blank = untimed), trigger
- * (seconds or m:ss; blank = manual), notes (multi-line) and an optional photo or video. Save is
- * disabled until the name is non-blank and both numeric fields parse. Used by both the editor and
- * the active screen.
+ * Bottom sheet editing one row of a workout. An exercise has a name, a duration (seconds or m:ss;
+ * blank = untimed), notes (multi-line) and an optional photo or video; a rest has a duration
+ * (blank = until you tap) and notes. Save is disabled until the name is non-blank and the duration
+ * parses. Used by both the editor and the active screen.
  *
  * Save commits a newly picked photo or video (see [MediaFiles]) off the main thread, then calls
  * [onSave] with the edited row (same id as [row]) and [onDismiss]. Cancelling discards a pick that
- * was never saved. Delete asks for confirmation, then calls [onDelete] and [onDismiss]. When
- * [onSaveAndAddAnother] is given, a "Save and add another" button saves the same way but calls
- * that instead of [onSave], so the caller can open the next blank sheet.
+ * was never saved. Delete asks for confirmation, then calls [onDelete] and [onDismiss].
+ * [onSaveAndAdd] is given for a new row: its buttons save the same way but call it instead of
+ * [onSave], with whether a rest is wanted next, so the caller can open the sheet for that row.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RowEditSheet(
-    row: ExerciseRow,
+    row: WorkoutRow,
     title: String,
     onDismiss: () -> Unit,
-    onSave: (ExerciseRow) -> Unit,
+    onSave: (WorkoutRow) -> Unit,
     onDelete: (() -> Unit)? = null,
-    onSaveAndAddAnother: ((ExerciseRow) -> Unit)? = null,
+    onSaveAndAdd: ((saved: WorkoutRow, restNext: Boolean) -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
@@ -87,7 +87,6 @@ fun RowEditSheet(
 
     var name by rememberSaveable(row.id) { mutableStateOf(row.name) }
     var durationText by rememberSaveable(row.id) { mutableStateOf(secondsText(row.durationSec)) }
-    var triggerText by rememberSaveable(row.id) { mutableStateOf(secondsText(row.triggerSec)) }
     var notes by rememberSaveable(row.id) { mutableStateOf(row.notes) }
     var confirmDelete by rememberSaveable(row.id) { mutableStateOf(false) }
 
@@ -100,15 +99,20 @@ fun RowEditSheet(
     val busy = importing || saving
 
     val duration = parseTimeField(durationText)
-    val trigger = parseTimeField(triggerText)
-    val canSave = name.isNotBlank() && duration is TimeField.Value && trigger is TimeField.Value && !busy
+    val canSave = name.isNotBlank() && duration is TimeField.Value && !busy
 
     val nameFocus = remember { FocusRequester() }
-    // A blank row is a new exercise: open with the keyboard on the name field.
+    val durationFocus = remember { FocusRequester() }
+    // A new row opens with the keyboard on the first field to fill in: an exercise's name, or a
+    // rest's length unless one was suggested.
     LaunchedEffect(row.id) {
-        if (row.name.isBlank()) {
+        val first = when {
+            row.isRest -> durationFocus.takeIf { onSaveAndAdd != null && row.isUntimed }
+            else -> nameFocus.takeIf { row.name.isBlank() }
+        }
+        if (first != null) {
             delay(200)
-            runCatching { nameFocus.requestFocus() }
+            runCatching { first.requestFocus() }
         }
     }
 
@@ -151,9 +155,9 @@ fun RowEditSheet(
         onDismiss()
     }
 
-    fun save(andAddAnother: Boolean) {
+    /** Save and hand the edited row to [report]. */
+    fun save(report: (WorkoutRow) -> Unit) {
         val d = duration as? TimeField.Value ?: return
-        val t = trigger as? TimeField.Value ?: return
         if (name.isBlank() || busy) return
         val rowName = name.trim()
         val rowNotes = notes.trim()
@@ -182,16 +186,16 @@ fun RowEditSheet(
                 return@launch
             }
             draftMedia = committed
-            val edited = ExerciseRow(
+            val edited = WorkoutRow(
                 id = row.id,
                 name = rowName,
                 durationSec = d.seconds,
-                triggerSec = t.seconds,
                 notes = rowNotes,
                 media = committed,
+                isRest = row.isRest,
             )
             saving = false
-            if (andAddAnother && onSaveAndAddAnother != null) onSaveAndAddAnother(edited) else onSave(edited)
+            report(edited)
             onDismiss()
         }
     }
@@ -212,21 +216,28 @@ fun RowEditSheet(
         ) {
             Text(title, style = MaterialTheme.typography.titleLarge, color = ExColors.text)
 
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text("Exercise name") },
-                singleLine = true,
-                isError = name.isBlank(),
-                supportingText = if (name.isBlank()) ({ Text("Required") }) else null,
-                keyboardOptions = KeyboardOptions(
-                    capitalization = KeyboardCapitalization.Sentences,
-                    imeAction = ImeAction.Next,
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusRequester(nameFocus),
-            )
+            if (!row.isRest) {
+                val nameHint = when {
+                    name.isBlank() -> "Required"
+                    draftMedia == null && WorkoutRow.isRestName(name) -> "Saved as a rest"
+                    else -> null
+                }
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Exercise name") },
+                    singleLine = true,
+                    isError = name.isBlank(),
+                    supportingText = nameHint?.let { hint -> { Text(hint) } },
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences,
+                        imeAction = ImeAction.Next,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(nameFocus),
+                )
+            }
 
             OutlinedTextField(
                 value = durationText,
@@ -236,28 +247,17 @@ fun RowEditSheet(
                 isError = duration is TimeField.Invalid,
                 supportingText = {
                     Text(
-                        if (duration is TimeField.Invalid) "Enter seconds like 90 or a time like 1:30"
-                        else "seconds or m:ss, blank = untimed"
+                        when {
+                            duration is TimeField.Invalid -> "Enter seconds like 90 or a time like 1:30"
+                            row.isRest -> "seconds or m:ss, blank = until you tap"
+                            else -> "seconds or m:ss, blank = untimed"
+                        }
                     )
                 },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            OutlinedTextField(
-                value = triggerText,
-                onValueChange = { triggerText = it },
-                label = { Text("Trigger") },
-                singleLine = true,
-                isError = trigger is TimeField.Invalid,
-                supportingText = {
-                    Text(
-                        if (trigger is TimeField.Invalid) "Enter seconds like 15 or a time like 0:45"
-                        else "rest seconds or m:ss before the next exercise, blank = manual"
-                    )
-                },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(durationFocus),
             )
 
             OutlinedTextField(
@@ -274,7 +274,7 @@ fun RowEditSheet(
             )
 
             // ---- photo or video ----
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!row.isRest) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Photo or video", style = MaterialTheme.typography.titleMedium, color = ExColors.text)
                 Text(
                     text = "Shown with the notes while the exercise is coming up or running.",
@@ -330,16 +330,20 @@ fun RowEditSheet(
 
             Spacer(Modifier.height(4.dp))
 
-            // The long label gets a row of its own so it never truncates on a narrow phone.
-            if (onSaveAndAddAnother != null) {
-                OutlinedButton(
-                    onClick = { save(andAddAnother = true) },
-                    enabled = canSave,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 52.dp),
-                ) {
-                    Text("Save and add another")
+            // The long labels get a row each so they never truncate on a narrow phone.
+            if (onSaveAndAdd != null) {
+                val next = if (row.isRest) listOf("Save and add an exercise" to false)
+                    else listOf("Save and add a rest" to true, "Save and add another exercise" to false)
+                next.forEach { (label, restNext) ->
+                    OutlinedButton(
+                        onClick = { save { saved -> onSaveAndAdd(saved, restNext) } },
+                        enabled = canSave,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp),
+                    ) {
+                        Text(label)
+                    }
                 }
             }
 
@@ -371,7 +375,7 @@ fun RowEditSheet(
                 }
                 Spacer(Modifier.width(4.dp))
                 Button(
-                    onClick = { save(andAddAnother = false) },
+                    onClick = { save(onSave) },
                     enabled = canSave,
                     modifier = Modifier.heightIn(min = 52.dp),
                 ) {
@@ -382,11 +386,8 @@ fun RowEditSheet(
     }
 
     if (confirmDelete && onDelete != null) {
-        ConfirmDialog(
-            title = "Delete ${row.name.ifBlank { "this exercise" }}?",
-            text = "The exercise is removed from the workout.",
-            confirmLabel = "Delete",
-            destructive = true,
+        DeleteRowDialog(
+            row = row,
             onConfirm = {
                 confirmDelete = false
                 onDelete()
@@ -395,6 +396,19 @@ fun RowEditSheet(
             onDismiss = { confirmDelete = false },
         )
     }
+}
+
+/** Asks before an exercise or rest is removed from its workout. */
+@Composable
+internal fun DeleteRowDialog(row: WorkoutRow, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    ConfirmDialog(
+        title = if (row.isRest) "Delete this rest?" else "Delete ${row.name.ifBlank { "this exercise" }}?",
+        text = "The ${if (row.isRest) "rest" else "exercise"} is removed from the workout.",
+        confirmLabel = "Delete",
+        destructive = true,
+        onConfirm = onConfirm,
+        onDismiss = onDismiss,
+    )
 }
 
 /** Thrown when a pending pick's file vanished before Save (a restart clears the pending area). */
@@ -419,9 +433,9 @@ private val MediaDraftSaver = listSaver<RowMedia?, String>(
     },
 )
 
-/** Result of parsing a duration / trigger field. */
+/** Result of parsing the duration field. */
 private sealed class TimeField {
-    /** Parsed seconds; null for blank or zero (untimed / manual). */
+    /** Parsed seconds; null for blank or zero (untimed, or a rest until you tap). */
     data class Value(val seconds: Int?) : TimeField()
     data object Invalid : TimeField()
 }
@@ -461,5 +475,5 @@ private fun parseTimeField(text: String): TimeField {
     return TimeField.Value(seconds.toInt().takeIf { it > 0 })
 }
 
-/** Plain seconds for pre-filling a field ("90"); blank for untimed / manual. */
+/** Plain seconds for pre-filling the field ("90"); blank without a length. */
 private fun secondsText(seconds: Int?): String = if (seconds == null || seconds <= 0) "" else seconds.toString()

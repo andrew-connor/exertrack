@@ -92,6 +92,8 @@ class Repository(private val dir: File) : SessionStore {
         val workoutsText = readText(workoutsFile)
         val loaded = workoutsText?.let { runCatching { Json.parseWorkoutsFile(it) }.getOrNull() }
         if (workoutsText != null && loaded?.complete != true) keepUnreadableCopy(workoutsFile, now)
+        // Triggers become rests once, in the file too; the file as it was stays beside it.
+        if (loaded?.converted == true) keepCopy(workoutsFile, "before-rest-rows", now)
         if (loaded == null) {
             _workouts.value = listOf(SampleWorkout.create(now))
             persistWorkouts()
@@ -105,6 +107,7 @@ class Repository(private val dir: File) : SessionStore {
             persistWorkouts()
         } else {
             _workouts.value = loaded.workouts
+            if (loaded.converted) persistWorkouts()
         }
         snapshot = readText(sessionFile)?.let { runCatching { Json.parseSnapshotDocument(it) }.getOrNull() }
         mediaDir.mkdirs()
@@ -140,8 +143,11 @@ class Repository(private val dir: File) : SessionStore {
         return stored
     }
 
-    fun deleteWorkout(id: String) {
-        _workouts.update { list -> list.filterNot { it.id == id } }
+    fun deleteWorkout(id: String) = deleteWorkouts(setOf(id))
+
+    /** Delete every workout in [ids] with a single write. Their log entries stay. */
+    fun deleteWorkouts(ids: Set<String>) {
+        _workouts.update { list -> list.filterNot { it.id in ids } }
         persistWorkouts()
         sweepMedia()
     }
@@ -421,16 +427,19 @@ class Repository(private val dir: File) : SessionStore {
         }
     }
 
-    /** Copy [file] to `<name>.unreadable-<time>.<ext>` beside it. */
     private fun keepUnreadableCopy(file: File, now: Long) {
-        runCatching {
-            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(now))
-            val copy = File(file.parentFile, "${file.nameWithoutExtension}.unreadable-$stamp.${file.extension}")
-            Files.copy(file.toPath(), copy.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            unreadableCopies = unreadableCopies + copy.name
-            runCatching { android.util.Log.w("Exertrack", "could not read all of ${file.name}; kept a copy as ${copy.name}") }
-        }
+        val copy = keepCopy(file, "unreadable", now) ?: return
+        unreadableCopies = unreadableCopies + copy
+        runCatching { android.util.Log.w("Exertrack", "could not read all of ${file.name}; kept a copy as $copy") }
     }
+
+    /** Copy [file] to `<name>.<reason>-<time>.<ext>` beside it. Returns the copy's name, or null when it failed. */
+    private fun keepCopy(file: File, reason: String, now: Long): String? = runCatching {
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(now))
+        val copy = File(file.parentFile, "${file.nameWithoutExtension}.$reason-$stamp.${file.extension}")
+        Files.copy(file.toPath(), copy.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        copy.name
+    }.getOrNull()
 
     private fun readText(file: File): String? =
         if (file.isFile) runCatching { file.readText(StandardCharsets.UTF_8) }.getOrNull() else null
@@ -455,13 +464,19 @@ object SampleWorkout {
         createdAt = now,
         updatedAt = now,
         rows = listOf(
-            ExerciseRow(name = "Jumping jacks", durationSec = 40, triggerSec = 15, notes = "Warm-up pace"),
-            ExerciseRow(name = "Push-ups", durationSec = null, triggerSec = null, notes = "10 reps, tap Done when finished"),
-            ExerciseRow(name = "Squats", durationSec = 45, triggerSec = 15),
-            ExerciseRow(name = "Plank", durationSec = 30, triggerSec = null, notes = "Keep hips level"),
-            ExerciseRow(name = "Lunges", durationSec = 45, triggerSec = 15, notes = "Alternate legs"),
-            ExerciseRow(name = "Mountain climbers", durationSec = 30, triggerSec = 20),
-            ExerciseRow(name = "Glute bridge", durationSec = 40, triggerSec = null),
+            WorkoutRow(name = "Jumping jacks", durationSec = 40, notes = "Warm-up pace"),
+            WorkoutRow.rest(15),
+            WorkoutRow(name = "Push-ups", notes = "10 reps, tap Done when finished"),
+            WorkoutRow.rest(null),
+            WorkoutRow(name = "Squats", durationSec = 45),
+            WorkoutRow.rest(15),
+            WorkoutRow(name = "Plank", durationSec = 30, notes = "Keep hips level"),
+            WorkoutRow.rest(20),
+            WorkoutRow(name = "Lunges", durationSec = 45, notes = "Alternate legs"),
+            WorkoutRow(name = "Mountain climbers", durationSec = 30),
+            WorkoutRow.rest(20),
+            WorkoutRow(name = "Glute bridge", durationSec = 40),
+            WorkoutRow.rest(60),
         ),
     )
 }

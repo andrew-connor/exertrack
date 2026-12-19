@@ -101,7 +101,7 @@ fun EndWorkoutSheet(
 
 /**
  * Shown over the whole screen when the engine is FINISHED: completed or stopped, the workout,
- * elapsed / active time and steps, the session notes field, then the session's exercise notes
+ * elapsed / active time and exercises, the session notes field, then the session's exercise notes
  * (tap one to add or edit its note). [details] are the session's details; [onSaveStepNote]
  * stores an exercise note right away, while the session notes are kept by [onSave].
  */
@@ -118,7 +118,7 @@ fun CompletionDialog(
     val sessionDetails = details.details
     val steps = remember(sessionDetails) { sessionDetails?.exerciseSteps().orEmpty() }
     val summary = "Elapsed ${Format.clock(entry.elapsedSec)} · Active ${Format.active(entry)} · " +
-        "${entry.completedSteps}/${entry.totalSteps} steps"
+        "${entry.completedSteps}/${entry.totalSteps} exercises"
 
     // The session's log entry is waiting for its notes: the only way out is Save.
     FullScreenDialog(onDismissRequest = {}, dismissOnBack = false) {

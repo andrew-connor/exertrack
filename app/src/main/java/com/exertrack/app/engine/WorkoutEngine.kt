@@ -1,6 +1,5 @@
 package com.exertrack.app.engine
 
-import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.LogEntry
 import com.exertrack.app.data.SegmentEnd
 import com.exertrack.app.data.SegmentKind
@@ -8,6 +7,7 @@ import com.exertrack.app.data.SessionStatus
 import com.exertrack.app.data.Settings
 import com.exertrack.app.data.StepRef
 import com.exertrack.app.data.Workout
+import com.exertrack.app.data.WorkoutRow
 import com.exertrack.app.data.newId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -50,7 +50,7 @@ class WorkoutEngine(
     private var phase: Phase = Phase.IDLE
     private var stepIndex = 0
     private var paused = false
-    /** Length of the current countdown; null for count-up phases (WAITING, untimed EXERCISE). */
+    /** Length of the current countdown; null for count-up phases (an untimed EXERCISE or REST). */
     private var phaseDurationMs: Long? = null
     private var phaseElapsedBeforeSegment = 0L
     private var segmentStartedAt = 0L
@@ -58,7 +58,8 @@ class WorkoutEngine(
     private var pausedMsAccum = 0L
     private var startedAtWall: Long? = null
     private val completed = LinkedHashSet<Int>()
-    private var lastAutoTransitionAt = Long.MIN_VALUE / 2
+    /** When the big button last changed its meaning by itself (a clock or an announcement ran out) or by being tapped. */
+    private var lastChangeAt = Long.MIN_VALUE / 2
     private var lastTickSecond = -1
     private var lastSnapshotAt = 0L
     private var logEntry: LogEntry? = null
@@ -82,9 +83,13 @@ class WorkoutEngine(
     /** How the current announcement ends when its hold is released (a tap or the timeout override "finished"). */
     private var holdEndCause = SegmentEnd.SPOKEN
 
-    private val rows: List<ExerciseRow> get() = workout?.rows ?: emptyList()
-    private val totalSteps: Int get() = rows.size * (workout?.rounds ?: 1)
-    private fun rowAt(step: Int): ExerciseRow? = if (rows.isEmpty()) null else rows[step % rows.size]
+    private val rows: List<WorkoutRow> get() = workout?.rows ?: emptyList()
+    private val totalSteps: Int get() = workout?.totalSteps ?: 0
+    private fun rowAt(step: Int): WorkoutRow? = if (rows.isEmpty()) null else rows[step % rows.size]
+    private val WorkoutRow.durationMs: Long? get() = durationSec?.takeIf { it > 0 }?.let { it * 1000L }
+    private val Workout.leadInMs: Long? get() = leadInSec.takeIf { it > 0 }?.let { it * 1000L }
+    /** Exercises over so far, for the log; rests are steps too but not counted. */
+    private val completedExercises: Int get() = completed.count { it < totalSteps && rowAt(it)?.isRest == false }
     private val isActive: Boolean get() = phase != Phase.IDLE && phase != Phase.FINISHED
     private val running: Boolean get() = isActive && !paused && !holding
 
@@ -109,47 +114,29 @@ class WorkoutEngine(
 
     /** Swap in an edited copy of the current workout, adjusting a running clock if its row changed. */
     fun updateWorkout(workout: Workout) {
-        val old = this.workout
+        // No exercise left, so nothing can run on. The session stays in the log, counted in the workout as it was.
+        if (workout.totalSteps == 0) endSession(keepLog = true)
         this.workout = workout
-        if (old == null || !isActive) { publish(); return }
+        if (!isActive) { publish(); return }
         endCause = SegmentEnd.EDITED
-        if (rows.isEmpty()) { endSession(keepLog = false); return }
-        if (stepIndex >= totalSteps) stepIndex = totalSteps - 1
-        val now = clock.elapsedRealtime()
-        when (phase) {
-            Phase.EXERCISE -> {
-                val row = rowAt(stepIndex)!!
-                val newDuration = row.durationSec?.takeIf { it > 0 }?.let { it * 1000L }
-                if (newDuration != phaseDurationMs) {
-                    phaseDurationMs = newDuration
-                    timeline.plannedChanged(newDuration)
-                    if (newDuration != null && newDuration - phaseElapsedMs(now) <= 0) {
-                        completeStep()
-                        return
-                    }
-                    if (newDuration == null && paused) resume()
-                }
+        val step = stepIndex.coerceAtMost(totalSteps - 1)
+        val row = rowAt(step)!!
+        if (step != stepIndex || row.isRest != (phase == Phase.REST)) {
+            // The running row was turned into a rest, or back: start it over as what it is now.
+            startAt(step)
+            return
+        }
+        val newDuration = if (phase == Phase.LEAD_IN) workout.leadInMs else row.durationMs
+        if (newDuration != phaseDurationMs) {
+            phaseDurationMs = newDuration
+            timeline.plannedChanged(newDuration)
+            val over = newDuration != null && newDuration <= phaseElapsedMs(clock.elapsedRealtime())
+            if (phase == Phase.LEAD_IN) {
+                if (newDuration == null || over) { enterExercise(step, announce = false); return }
+            } else {
+                if (over) { completeStep(); return }
+                if (newDuration == null && paused) resume()
             }
-            Phase.REST -> {
-                val prev = rowAt(stepIndex - 1)
-                val newRest = prev?.triggerSec?.takeIf { it > 0 }?.let { it * 1000L }
-                if (newRest == null) { enterWaiting(stepIndex); return }
-                if (newRest != phaseDurationMs) {
-                    phaseDurationMs = newRest
-                    timeline.plannedChanged(newRest)
-                    if (newRest - phaseElapsedMs(now) <= 0) { enterExercise(stepIndex, announce = true, auto = false); return }
-                }
-            }
-            Phase.LEAD_IN -> {
-                val newLead = workout.leadInSec.takeIf { it > 0 }?.let { it * 1000L }
-                if (newLead == null) { enterExercise(stepIndex, announce = false, auto = false); return }
-                if (newLead != phaseDurationMs) {
-                    phaseDurationMs = newLead
-                    timeline.plannedChanged(newLead)
-                    if (newLead - phaseElapsedMs(now) <= 0) { enterExercise(stepIndex, announce = false, auto = false); return }
-                }
-            }
-            else -> {}
         }
         // The remaining time and the timeline's planned length may have changed: save them now.
         writeSnapshot(force = true)
@@ -159,8 +146,9 @@ class WorkoutEngine(
 
     /** The big button. */
     fun primaryTap() {
-        val now = clock.elapsedRealtime()
-        if (now - lastAutoTransitionAt < DEBOUNCE_MS) return
+        // The button just changed under the thumb, or this is the second half of a double tap: an
+        // untimed exercise must not be over before it began.
+        if (clock.elapsedRealtime() - lastChangeAt < DEBOUNCE_MS) return
         if (holding) {
             // Tapping during the announcement skips the rest of it and starts the clock now.
             holdEndCause = SegmentEnd.TAP
@@ -169,49 +157,45 @@ class WorkoutEngine(
             return
         }
         when (phase) {
-            Phase.IDLE -> startSession(0)
-            Phase.LEAD_IN, Phase.REST -> togglePause()
-            Phase.EXERCISE -> if (phaseDurationMs == null) {
-                endCause = SegmentEnd.DONE
-                completeStep()
-            } else {
-                togglePause()
+            Phase.IDLE -> {
+                startSession(0)
+                lastChangeAt = clock.elapsedRealtime()
             }
-            Phase.WAITING -> {
-                endCause = SegmentEnd.TAP
-                enterLeadIn(stepIndex)
+            Phase.LEAD_IN -> togglePause()
+            Phase.EXERCISE, Phase.REST -> if (phaseDurationMs != null) {
+                togglePause()
+            } else {
+                endCause = if (phase == Phase.REST) SegmentEnd.TAP else SegmentEnd.DONE
+                completeStep()
+                lastChangeAt = clock.elapsedRealtime()
             }
             Phase.FINISHED -> {}
         }
     }
 
-    /** End the current exercise or rest now. */
+    /** End the current exercise or rest now and go on with the next one. */
     fun skip() {
         endCause = SegmentEnd.SKIP
         when (phase) {
-            Phase.LEAD_IN -> enterExercise(stepIndex, announce = false, auto = false)
-            Phase.EXERCISE -> completeStep()
-            Phase.REST -> enterExercise(stepIndex, announce = true, auto = false)
-            Phase.WAITING -> enterLeadIn(stepIndex)
+            Phase.LEAD_IN -> enterExercise(stepIndex, announce = false)
+            Phase.EXERCISE, Phase.REST -> completeStep()
             else -> {}
         }
     }
 
-    /** Go to the previous step's lead-in (or restart step 0). */
+    /** Go back one step, exercise or rest (or restart the first). */
     fun back() {
         if (!isActive) return
         endCause = SegmentEnd.BACK
-        val target = (stepIndex - 1).coerceAtLeast(0)
-        enterLeadIn(target)
+        startAt((stepIndex - 1).coerceAtLeast(0))
     }
 
-    /** Jump to any step's lead-in, starting a session first if needed. */
+    /** Jump to any step, starting a session first if needed. */
     fun jumpTo(step: Int) {
-        if (workout == null || rows.isEmpty()) return
+        if (totalSteps == 0 || phase == Phase.FINISHED) return
         val target = step.coerceIn(0, totalSteps - 1)
-        if (phase == Phase.FINISHED) return
         endCause = SegmentEnd.JUMP
-        if (phase == Phase.IDLE) startSession(target) else enterLeadIn(target)
+        if (phase == Phase.IDLE) startSession(target) else startAt(target)
     }
 
     fun pause() {
@@ -288,7 +272,7 @@ class WorkoutEngine(
     /** Restore an interrupted session, paused, from its snapshot. */
     fun restore(snapshot: SessionSnapshot, workout: Workout) {
         this.workout = workout
-        if (workout.rows.isEmpty() || snapshot.phase == Phase.IDLE || snapshot.phase == Phase.FINISHED) {
+        if (workout.totalSteps == 0 || !snapshot.canResume) {
             discardSnapshot(snapshot)
             return
         }
@@ -299,15 +283,13 @@ class WorkoutEngine(
         startedAtWall = snapshot.startedAtWall
         completed.addAll(snapshot.completedSteps.filter { it in 0 until totalSteps })
         stepIndex = snapshot.stepIndex.coerceIn(0, totalSteps - 1)
-        phase = snapshot.phase
-        phaseDurationMs = when (phase) {
-            Phase.LEAD_IN -> workout.leadInSec.takeIf { it > 0 }?.let { it * 1000L }
-            Phase.EXERCISE -> rowAt(stepIndex)?.durationSec?.takeIf { it > 0 }?.let { it * 1000L }
-            Phase.REST -> rowAt(stepIndex - 1)?.triggerSec?.takeIf { it > 0 }?.let { it * 1000L }
-            else -> null
+        val row = rowAt(stepIndex)!!
+        phase = when {
+            row.isRest -> Phase.REST
+            snapshot.phase == Phase.LEAD_IN && workout.leadInMs != null -> Phase.LEAD_IN
+            else -> Phase.EXERCISE
         }
-        if (phase == Phase.REST && phaseDurationMs == null) phase = Phase.WAITING
-        if (phase == Phase.LEAD_IN && phaseDurationMs == null) { phase = Phase.EXERCISE; phaseDurationMs = rowAt(stepIndex)?.durationSec?.takeIf { it > 0 }?.let { it * 1000L } }
+        phaseDurationMs = if (phase == Phase.LEAD_IN) workout.leadInMs else row.durationMs
         phaseElapsedBeforeSegment = snapshot.phaseElapsedMs.coerceAtLeast(0)
         // time since the snapshot was written counts as paused time
         pausedMsAccum = snapshot.pausedMs + (wallNow - snapshot.savedAtWall).coerceAtLeast(0)
@@ -317,9 +299,9 @@ class WorkoutEngine(
             workoutName = workout.name,
             startedAt = snapshot.startedAtWall,
             zoneId = zoneId(),
-            totalSteps = totalSteps,
+            totalSteps = workout.totalExercises,
             rounds = workout.rounds,
-            rowCount = workout.rows.size,
+            rowCount = workout.exerciseCount,
         )
         if (phaseDurationMs != null) {
             paused = true
@@ -348,7 +330,10 @@ class WorkoutEngine(
         publish()
     }
 
-    /** The user chose not to resume: close the log entry as INTERRUPTED and clear the snapshot. */
+    /**
+     * The session is not resumed: close its log entry as INTERRUPTED and clear the snapshot. What it
+     * completed is already in the entry, which is kept up to date with every step.
+     */
     fun discardSnapshot(snapshot: SessionSnapshot) {
         val entry = store.findLog(snapshot.sessionId)
         if (entry != null && entry.status == SessionStatus.IN_PROGRESS) {
@@ -358,7 +343,6 @@ class WorkoutEngine(
                     finishedAt = snapshot.savedAtWall,
                     elapsedSec = ((snapshot.savedAtWall - entry.startedAt) / 1000).toInt().coerceAtLeast(0),
                     pausedSec = nearestSec(snapshot.pausedMs),
-                    completedSteps = snapshot.completedSteps.size,
                 )
             )
         }
@@ -391,7 +375,8 @@ class WorkoutEngine(
             val remaining = duration - phaseElapsedMs(now)
             if (remaining <= 0) {
                 endCause = SegmentEnd.TIMER
-                onCountdownEnded()
+                if (phase == Phase.LEAD_IN) enterExercise(stepIndex, announce = false) else completeStep(onTime = true)
+                lastChangeAt = now
                 return
             }
             val sec = ((remaining + 999) / 1000).toInt()
@@ -411,7 +396,7 @@ class WorkoutEngine(
 
     private fun startSession(step: Int) {
         val w = workout ?: return
-        if (w.rows.isEmpty()) return
+        if (w.totalSteps == 0) return
         resetInternals()
         val wallNow = clock.wallTime()
         sessionId = newId()
@@ -423,75 +408,74 @@ class WorkoutEngine(
             workoutName = w.name,
             startedAt = wallNow,
             zoneId = zoneId(),
-            totalSteps = totalSteps,
+            totalSteps = w.totalExercises,
             rounds = w.rounds,
-            rowCount = w.rows.size,
+            rowCount = w.exerciseCount,
         ).also { store.upsertLog(it) }
         cues.prepare()
-        enterLeadIn(step)
+        startAt(step)
     }
 
-    private fun enterLeadIn(step: Int) {
+    /** Start [step] from a standstill (Start, Back, Start from here): an exercise gets its "get ready" first. */
+    private fun startAt(step: Int) {
         val w = workout ?: return
-        val leadMs = w.leadInSec.takeIf { it > 0 }?.let { it * 1000L }
-        if (leadMs == null) { enterExercise(step, announce = true, auto = false); return }
-        setPhase(Phase.LEAD_IN, step, leadMs)
-        rowAt(step)?.let { announce("${it.name}, ${spokenDuration(it)}", goChimeOnRelease = false) }
-        afterTransition()
+        val row = rowAt(step) ?: return
+        val leadMs = w.leadInMs
+        when {
+            row.isRest -> enterRest(step)
+            leadMs == null -> enterExercise(step, announce = true)
+            else -> {
+                setPhase(Phase.LEAD_IN, step, leadMs)
+                announce("${row.name}, ${spokenDuration(row)}", goChimeOnRelease = false)
+                afterTransition()
+            }
+        }
     }
 
-    private fun enterExercise(step: Int, announce: Boolean, auto: Boolean) {
+    /** With [announce] the announcement comes first; the GO chime and the clock follow once it is done. */
+    private fun enterExercise(step: Int, announce: Boolean) {
         val row = rowAt(step) ?: return
-        setPhase(Phase.EXERCISE, step, row.durationSec?.takeIf { it > 0 }?.let { it * 1000L })
-        if (announce && settings().speechEnabled) {
-            // Announce first; the GO chime and the clock follow once the announcement is done.
+        setPhase(Phase.EXERCISE, step, row.durationMs)
+        if (announce) {
             announce("${row.name}, ${spokenDuration(row)}", goChimeOnRelease = true)
         } else {
             cues.chime(ChimeKind.GO)
         }
-        if (auto) lastAutoTransitionAt = clock.elapsedRealtime()
         afterTransition()
     }
 
-    private fun enterRest(step: Int, restSec: Int) {
-        setPhase(Phase.REST, step, restSec * 1000L)
-        rowAt(step)?.let { announce("Rest, ${spokenSeconds(restSec)}. Next: ${it.name}, ${spokenDuration(it)}.", goChimeOnRelease = false) }
+    private fun enterRest(step: Int) {
+        val rest = rowAt(step) ?: return
+        val sec = rest.durationSec?.takeIf { it > 0 }
+        setPhase(Phase.REST, step, rest.durationMs)
+        val next = rowAt(step + 1)?.takeIf { !it.isRest }?.let { "Next: ${it.name}, ${spokenDuration(it)}." }
+        if (sec != null) {
+            announce(listOfNotNull("Rest, ${spokenSeconds(sec)}.", next).joinToString(" "), goChimeOnRelease = false)
+        } else {
+            speakIfEnabled(listOfNotNull("Rest.", next, "Tap when ready.").joinToString(" "), interrupt = true)
+        }
         afterTransition()
     }
 
-    private fun enterWaiting(step: Int) {
-        setPhase(Phase.WAITING, step, null)
-        rowAt(step)?.let { speakIfEnabled("Next: ${it.name}, ${spokenDuration(it)}. Tap when ready.", interrupt = true) }
-        afterTransition()
-    }
-
-    private fun completeStep(auto: Boolean = false) {
+    /** The current exercise or rest is over: roll into the next one, or finish. [onTime] when its clock ran out. */
+    private fun completeStep(onTime: Boolean = false) {
         val row = rowAt(stepIndex) ?: return
         completed.add(stepIndex)
-        cues.chime(ChimeKind.DONE)
-        if (auto) lastAutoTransitionAt = clock.elapsedRealtime()
-        updateLog()
-        if (stepIndex >= totalSteps - 1) {
-            finish(SessionStatus.COMPLETED)
-            return
-        }
-        val next = stepIndex + 1
-        val rest = row.triggerSec?.takeIf { it > 0 }
-        if (rest != null) enterRest(next, rest) else enterWaiting(next)
-        if (auto) lastAutoTransitionAt = clock.elapsedRealtime()
-    }
-
-    private fun onCountdownEnded() {
-        when (phase) {
-            Phase.LEAD_IN -> enterExercise(stepIndex, announce = false, auto = true)
-            Phase.EXERCISE -> completeStep(auto = true)
-            // A short rest's opening announcement is recent enough; after a long rest the exercise
-            // is announced again (clock held) before the GO chime.
-            Phase.REST -> {
-                val longRest = (phaseDurationMs ?: 0L) > REANNOUNCE_AFTER_REST_SEC * 1000L
-                enterExercise(stepIndex, announce = longRest, auto = true)
+        val nextStep = stepIndex + 1
+        val next = if (nextStep < totalSteps) rowAt(nextStep) else null
+        // From one exercise straight into another without speech between them, the DONE and GO
+        // chimes would sound at once: GO alone says both.
+        val goFollowsAtOnce = next != null && !next.isRest && !settings().speechEnabled
+        if (!row.isRest && !goFollowsAtOnce) cues.chime(ChimeKind.DONE)
+        when {
+            next == null -> finish(SessionStatus.COMPLETED)
+            next.isRest -> enterRest(nextStep)
+            else -> {
+                // What a short rest said when it began is recent enough; otherwise the exercise is
+                // announced (clock held) before the GO chime.
+                val justAnnounced = row.isRest && onTime && (row.durationSec ?: 0) <= REANNOUNCE_AFTER_REST_SEC
+                enterExercise(nextStep, announce = !justAnnounced)
             }
-            else -> {}
         }
     }
 
@@ -515,8 +499,8 @@ class WorkoutEngine(
             finishedAt = wallNow,
             elapsedSec = totalElapsedSec(wallNow),
             pausedSec = nearestSec(pausedMsAccum),
-            completedSteps = completed.size,
-            totalSteps = totalSteps,
+            completedSteps = completedExercises,
+            totalSteps = workout?.totalExercises ?: 0,
         )
         store.upsertLog(entry)
         finishedEntry = entry
@@ -614,6 +598,7 @@ class WorkoutEngine(
         if (!holding || token != holdToken) return
         holding = false
         segmentStartedAt = clock.elapsedRealtime()
+        lastChangeAt = segmentStartedAt
         lastTickSecond = -1
         timeline.announceEnded(holdEndCause)
         timeline.clockStarted()
@@ -637,16 +622,16 @@ class WorkoutEngine(
 
     // ---- helpers ----
 
-    /** The (round, exercise) of [step], as the timeline and the session notes record it. */
+    /** The (round, row) of [step], as the timeline and the session notes record it. */
     private fun refAt(step: Int): StepRef? {
+        val w = workout ?: return null
         val row = rowAt(step) ?: return null
-        return StepRef(round = step / rows.size + 1, rowId = row.id, rowName = row.name, rowNumber = step % rows.size + 1)
+        return StepRef(round = step / rows.size + 1, rowId = row.id, rowName = row.name, rowNumber = w.exerciseNumber(step % rows.size))
     }
 
     private fun segmentKind(p: Phase): SegmentKind = when (p) {
         Phase.LEAD_IN -> SegmentKind.LEAD_IN
         Phase.REST -> SegmentKind.REST
-        Phase.WAITING -> SegmentKind.WAIT
         else -> SegmentKind.EXERCISE
     }
 
@@ -672,8 +657,8 @@ class WorkoutEngine(
         logEntry = entry.copy(
             elapsedSec = totalElapsedSec(wallNow),
             pausedSec = nearestSec(currentPausedMs(now)),
-            completedSteps = completed.size,
-            totalSteps = totalSteps,
+            completedSteps = completedExercises,
+            totalSteps = workout?.totalExercises ?: 0,
         ).also { store.upsertLog(it) }
     }
 
@@ -746,7 +731,7 @@ class WorkoutEngine(
         )
     }
 
-    private fun spokenDuration(row: ExerciseRow): String {
+    private fun spokenDuration(row: WorkoutRow): String {
         val sec = row.durationSec?.takeIf { it > 0 } ?: return "until done"
         return spokenSeconds(sec)
     }

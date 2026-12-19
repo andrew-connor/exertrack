@@ -1,8 +1,11 @@
 package com.exertrack.app.ui
 
 import android.provider.DocumentsContract
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,11 +25,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -46,13 +52,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
@@ -67,9 +81,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** How many of the workouts about to be deleted the question names. */
+private const val NAMES_IN_QUESTION = 5
+
+/** Keeps the selected workouts across a configuration change or process restart. */
+private val IdSetSaver = listSaver<Set<String>, String>(save = { it.toList() }, restore = { it.toSet() })
+
 /**
  * Workout list (see docs/DESIGN.md). "New workout" creates one through the repository and calls
- * [onEditWorkout] with its id. Card menu: Edit, Duplicate, Rename, Export CSV, Delete (confirm).
+ * [onEditWorkout] with its id. Card menu: Edit, Duplicate, Rename, Export CSV, Select, Delete
+ * (confirm). "Select" turns the cards into checkboxes for deleting several workouts at once.
  */
 @Composable
 fun HomeScreen(
@@ -84,6 +105,7 @@ fun HomeScreen(
     val session by AppGraph.engine.state.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
     val snackbar = remember { SnackbarHostState() }
 
     // The repository's list order is the user's order: press and hold a card to drag it.
@@ -100,6 +122,46 @@ fun HomeScreen(
     fun notify(message: String) {
         scope.launch { snackbar.showSnackbar(message) }
     }
+
+    // ---- selecting several workouts ----
+    var selecting by rememberSaveable { mutableStateOf(false) }
+    var selectedIds by rememberSaveable(stateSaver = IdSetSaver) { mutableStateOf(emptySet<String>()) }
+    // The card tapped last; pressing and holding another one selects everything from here to there.
+    var anchorId by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmDeleteSelected by rememberSaveable { mutableStateOf(false) }
+
+    // The workout of a running session can be neither selected nor deleted.
+    val runningId = session.workout?.id?.takeIf { session.isActive }
+    val selectable = workouts.filter { it.id != runningId }
+    val selected = selectable.filter { it.id in selectedIds }
+
+    fun setSelecting(on: Boolean, first: String? = null) {
+        selecting = on
+        selectedIds = setOfNotNull(first)
+        anchorId = first
+    }
+
+    fun notifyRunning(workout: Workout) = notify("${workout.name} is running. End the workout before deleting it.")
+
+    fun toggleSelected(workout: Workout) {
+        if (workout.id == runningId) {
+            notifyRunning(workout)
+            return
+        }
+        selectedIds = if (workout.id in selectedIds) selectedIds - workout.id else selectedIds + workout.id
+        anchorId = workout.id
+    }
+
+    fun selectUpTo(workout: Workout) {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        val to = workouts.indexOfFirst { it.id == workout.id }
+        val from = workouts.indexOfFirst { it.id == anchorId }.takeIf { it >= 0 } ?: to
+        if (to < 0) return
+        selectedIds = selectedIds + workouts.subList(minOf(from, to), maxOf(from, to) + 1).map { it.id }
+        anchorId = workout.id
+    }
+
+    BackHandler(enabled = selecting) { setSelecting(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(Exporters.MIME_CSV)
@@ -132,21 +194,51 @@ fun HomeScreen(
         containerColor = ExColors.background,
         contentColor = ExColors.text,
         topBar = {
-            ExTopBar(
-                title = "Exertrack",
-                actions = {
-                    TextButton(onClick = onImport) { Text("Import") }
-                    IconButton(onClick = onLog) {
-                        Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Workout log")
-                    }
-                    IconButton(onClick = onSettings) {
-                        Icon(Icons.Filled.Settings, contentDescription = "Settings")
-                    }
-                },
-            )
+            val textPadding = PaddingValues(horizontal = 8.dp)
+            if (selecting) {
+                val all = selected.size == selectable.size
+                ExTopBar(
+                    title = if (selected.isEmpty()) "Select workouts" else "${selected.size} selected",
+                    onBack = { setSelecting(false) },
+                    backIcon = Icons.Filled.Close,
+                    backLabel = "Stop selecting",
+                    actions = {
+                        TextButton(
+                            onClick = { selectedIds = if (all) emptySet() else selectable.map { it.id }.toSet() },
+                            enabled = selectable.isNotEmpty(),
+                            contentPadding = textPadding,
+                        ) {
+                            Text(if (all && selected.isNotEmpty()) "Select none" else "Select all")
+                        }
+                        IconButton(onClick = { confirmDeleteSelected = true }, enabled = selected.isNotEmpty()) {
+                            Icon(
+                                Icons.Filled.Delete,
+                                contentDescription = "Delete the selected workouts",
+                                tint = if (selected.isNotEmpty()) ExColors.danger else ExColors.textDim,
+                            )
+                        }
+                    },
+                )
+            } else {
+                ExTopBar(
+                    title = "Exertrack",
+                    actions = {
+                        if (workouts.isNotEmpty()) {
+                            TextButton(onClick = { setSelecting(true) }, contentPadding = textPadding) { Text("Select") }
+                        }
+                        TextButton(onClick = onImport, contentPadding = textPadding) { Text("Import") }
+                        IconButton(onClick = onLog) {
+                            Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Workout log")
+                        }
+                        IconButton(onClick = onSettings) {
+                            Icon(Icons.Filled.Settings, contentDescription = "Settings")
+                        }
+                    },
+                )
+            }
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
+            if (!selecting) ExtendedFloatingActionButton(
                 onClick = {
                     val created = repository.newWorkout()
                     onEditWorkout(created.id)
@@ -173,10 +265,14 @@ fun HomeScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (sorted.size > 1) {
-                    item(key = "reorder-hint") {
+                if (selecting || sorted.size > 1) {
+                    item(key = "hint") {
                         Text(
-                            text = "Press and hold a workout to move it",
+                            text = if (selecting) {
+                                "Tap workouts to select them. To select a whole stretch, tap the first one, then press and hold the last."
+                            } else {
+                                "Press and hold a workout to move it"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = ExColors.textDim,
                             modifier = Modifier.padding(start = 4.dp, bottom = 2.dp),
@@ -184,6 +280,17 @@ fun HomeScreen(
                     }
                 }
                 items(sorted, key = { it.id }) { workout ->
+                    if (selecting) {
+                        SelectableWorkoutCard(
+                            workout = workout,
+                            selected = workout.id in selectedIds && workout.id != runningId,
+                            enabled = workout.id != runningId,
+                            modifier = Modifier.animateItem(),
+                            onToggle = { toggleSelected(workout) },
+                            onSelectUpTo = { selectUpTo(workout) },
+                        )
+                        return@items
+                    }
                     WorkoutCard(
                         workout = workout,
                         modifier = Modifier
@@ -211,14 +318,11 @@ fun HomeScreen(
                             exportTargetId = workout.id
                             exportLauncher.launch(Format.fileStem(workout.name) + ".csv")
                         },
-                        onDelete = {
-                            val inUse = session.isActive && session.workout?.id == workout.id
-                            if (inUse) {
-                                notify("${workout.name} is running. End the workout before deleting it.")
-                            } else {
-                                deleteTarget = workout
-                            }
+                        onSelect = {
+                            setSelecting(true)
+                            toggleSelected(workout)
                         },
+                        onDelete = { if (workout.id == runningId) notifyRunning(workout) else deleteTarget = workout },
                     )
                 }
             }
@@ -250,6 +354,69 @@ fun HomeScreen(
             onDismiss = { deleteTarget = null },
         )
     }
+
+    if (confirmDeleteSelected && selected.isNotEmpty()) {
+        val one = selected.singleOrNull()
+        ConfirmDialog(
+            title = if (one != null) "Delete ${one.name}?" else "Delete ${selected.size} workouts?",
+            text = if (one != null) "The workout is removed from this list. Its entries in the log are kept."
+                else namesOf(selected) + "\n\nThey are removed from this list. Their entries in the log are kept.",
+            confirmLabel = "Delete",
+            destructive = true,
+            onConfirm = {
+                confirmDeleteSelected = false
+                repository.deleteWorkouts(selected.map { it.id }.toSet())
+                notify("Deleted ${one?.name ?: "${selected.size} workouts"}")
+                setSelecting(false)
+            },
+            onDismiss = { confirmDeleteSelected = false },
+        )
+    }
+}
+
+/** The first few names, one per line, and how many more there are. */
+private fun namesOf(workouts: List<Workout>): String {
+    // "and 1 more" takes the line the last name could have had.
+    val shown = if (workouts.size <= NAMES_IN_QUESTION + 1) workouts else workouts.take(NAMES_IN_QUESTION)
+    val rest = workouts.size - shown.size
+    return shown.joinToString("\n") { it.name } + if (rest > 0) "\nand $rest more" else ""
+}
+
+/** A card while selecting: tap to select it or not, press and hold to select everything up to it. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SelectableWorkoutCard(
+    workout: Workout,
+    selected: Boolean,
+    /** False for the workout that is running, which cannot be selected. */
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onToggle: () -> Unit,
+    onSelectUpTo: () -> Unit,
+) {
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(CardDefaults.shape)
+            .combinedClickable(role = Role.Checkbox, onLongClick = onSelectUpTo, onClick = onToggle)
+            .semantics { toggleableState = ToggleableState(selected) },
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) ExColors.surfaceHigh else ExColors.surface,
+            contentColor = ExColors.text,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, top = 16.dp, bottom = 16.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // The whole card is the touch target.
+            Checkbox(checked = selected, onCheckedChange = null, enabled = enabled)
+            Spacer(Modifier.width(16.dp))
+            WorkoutLines(workout, Modifier.weight(1f))
+        }
+    }
 }
 
 @Composable
@@ -261,6 +428,7 @@ private fun WorkoutCard(
     onDuplicate: () -> Unit,
     onRename: () -> Unit,
     onExport: () -> Unit,
+    onSelect: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -276,27 +444,7 @@ private fun WorkoutCard(
                 .padding(start = 20.dp, top = 16.dp, bottom = 16.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = workout.name,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = ExColors.text,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = summaryLine(workout),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = ExColors.textDim,
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = lastUsedLine(workout),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = ExColors.textDim,
-                )
-            }
+            WorkoutLines(workout, Modifier.weight(1f))
             Spacer(Modifier.width(8.dp))
             Box {
                 IconButton(onClick = { menuOpen = true }) {
@@ -315,6 +463,7 @@ private fun WorkoutCard(
                     MenuEntry("Duplicate") { menuOpen = false; onDuplicate() }
                     MenuEntry("Rename") { menuOpen = false; onRename() }
                     MenuEntry("Export CSV") { menuOpen = false; onExport() }
+                    MenuEntry("Select") { menuOpen = false; onSelect() }
                     DropdownMenuItem(
                         text = { Text("Delete", color = ExColors.danger) },
                         onClick = { menuOpen = false; onDelete() },
@@ -325,19 +474,35 @@ private fun WorkoutCard(
     }
 }
 
+/** What a card says about its workout: name, size and length, when it was last used. */
+@Composable
+private fun WorkoutLines(workout: Workout, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        Text(
+            text = workout.name,
+            style = MaterialTheme.typography.titleLarge,
+            color = ExColors.text,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = Format.workoutSummary(workout),
+            style = MaterialTheme.typography.bodyMedium,
+            color = ExColors.textDim,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = lastUsedLine(workout),
+            style = MaterialTheme.typography.bodyMedium,
+            color = ExColors.textDim,
+        )
+    }
+}
+
 @Composable
 private fun MenuEntry(label: String, onClick: () -> Unit) {
     DropdownMenuItem(text = { Text(label, color = ExColors.text) }, onClick = onClick)
-}
-
-/** "10 exercises · 3 rounds · ~24 min" (rounds omitted when 1, estimate omitted when 0). */
-private fun summaryLine(workout: Workout): String {
-    val parts = ArrayList<String>(3)
-    parts += if (workout.rows.size == 1) "1 exercise" else "${workout.rows.size} exercises"
-    if (workout.rounds > 1) parts += "${workout.rounds} rounds"
-    val estimate = workout.estimatedSeconds()
-    if (estimate > 0) parts += "~" + Format.shortDuration(estimate)
-    return parts.joinToString(" · ")
 }
 
 private fun lastUsedLine(workout: Workout): String =

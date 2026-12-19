@@ -18,6 +18,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.exertrack.app.ui.theme.ExColors
@@ -29,6 +30,8 @@ import com.exertrack.app.ui.theme.ExColors
 fun ExTopBar(
     title: String,
     onBack: (() -> Unit)? = null,
+    backIcon: ImageVector = Icons.AutoMirrored.Filled.ArrowBack,
+    backLabel: String = "Back",
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     TopAppBar(
@@ -36,7 +39,7 @@ fun ExTopBar(
         navigationIcon = {
             if (onBack != null) {
                 IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    Icon(backIcon, contentDescription = backLabel)
                 }
             }
         },

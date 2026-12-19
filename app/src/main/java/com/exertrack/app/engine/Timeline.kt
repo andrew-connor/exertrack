@@ -7,7 +7,7 @@ import com.exertrack.app.data.StepRef
 
 /**
  * Records a session's timeline for [WorkoutEngine]: one [Segment] per stretch of the session
- * (get ready, announcement, exercise, rest, wait, pause). Lengths come from the monotonic clock,
+ * (get ready, announcement, exercise, rest, pause). Lengths come from the monotonic clock,
  * times of day from the wall clock.
  *
  * The engine reports what happens; this class decides what is open:

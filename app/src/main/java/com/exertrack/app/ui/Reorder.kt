@@ -203,16 +203,13 @@ class ReorderState internal constructor(
             if (info.index == waiting || System.currentTimeMillis() - pendingSince > MOVE_SETTLE_MS) pendingIndex = null
         }
         if (pendingIndex == null) {
-            val target = listState.layoutInfo.visibleItemsInfo.firstOrNull { other ->
-                if (other.key == key || other.key !in keys) return@firstOrNull false
-                val otherCentre = other.offset + other.size / 2f
-                when {
-                    // Moving down: an item below us whose centre we have passed.
-                    displacement > 0f -> other.offset > info.offset && centre > otherCentre && centre < other.offset + other.size
-                    // Moving up: an item above us whose centre we have passed.
-                    displacement < 0f -> other.offset < info.offset && centre < otherCentre && centre >= other.offset
-                    else -> false
-                }
+            // The furthest item whose centre we have passed, so that a fast drag cannot leave a low
+            // card behind that it jumped over between two pointer events.
+            val others = listState.layoutInfo.visibleItemsInfo.filter { it.key != key && it.key in keys }
+            val target = when {
+                displacement > 0f -> others.lastOrNull { it.offset > info.offset && centre > it.offset + it.size / 2f }
+                displacement < 0f -> others.firstOrNull { it.offset < info.offset && centre < it.offset + it.size / 2f }
+                else -> null
             }
             if (target != null) {
                 pendingIndex = target.index

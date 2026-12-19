@@ -1,6 +1,5 @@
 package com.exertrack.app.io
 
-import com.exertrack.app.data.ExerciseRow
 import com.exertrack.app.data.Json
 import com.exertrack.app.data.LogEntry
 import com.exertrack.app.data.MediaKind
@@ -15,6 +14,7 @@ import com.exertrack.app.data.StepNote
 import com.exertrack.app.data.StepRef
 import com.exertrack.app.data.VibrationMode
 import com.exertrack.app.data.Workout
+import com.exertrack.app.data.WorkoutRow
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -53,11 +53,13 @@ class BackupTest {
             createdAt = 10L,
             updatedAt = 20L,
             rows = listOf(
-                ExerciseRow(id = "r1", name = "Squats", durationSec = 40, triggerSec = 15, notes = "Deep", media = video),
-                ExerciseRow(id = "r2", name = "Plank", durationSec = null, triggerSec = null),
-                ExerciseRow(id = "r3", name = "Lunges", durationSec = 30, media = photo),
+                WorkoutRow(id = "r1", name = "Squats", durationSec = 40, notes = "Deep", media = video),
+                WorkoutRow.rest(15, id = "r1b"),
+                WorkoutRow(id = "r2", name = "Plank"),
+                WorkoutRow.rest(null, notes = "Breathe", id = "r2b"),
+                WorkoutRow(id = "r3", name = "Lunges", durationSec = 30, media = photo),
                 // The same file attached twice must be written once.
-                ExerciseRow(id = "r4", name = "Lunges again", durationSec = 30, media = photo),
+                WorkoutRow(id = "r4", name = "Lunges again", durationSec = 30, media = photo),
             ),
         ),
         Workout(
@@ -66,8 +68,8 @@ class BackupTest {
             createdAt = 30L,
             updatedAt = 40L,
             rows = listOf(
-                ExerciseRow(id = "r5", name = "Crunches", durationSec = 45, media = pending),
-                ExerciseRow(id = "r6", name = "Bridge", durationSec = 45, media = missing),
+                WorkoutRow(id = "r5", name = "Crunches", durationSec = 45, media = pending),
+                WorkoutRow(id = "r6", name = "Bridge", durationSec = 45, media = missing),
             ),
         ),
     )
@@ -179,8 +181,7 @@ class BackupTest {
         assertEquals(workouts.map { it.id }, data.workouts.map { it.id })
         assertEquals(workouts.map { it.name }, data.workouts.map { it.name })
         assertEquals(workouts.map { it.notes }, data.workouts.map { it.notes })
-        assertEquals(workouts.flatMap { w -> w.rows.map { it.media } }, data.workouts.flatMap { w -> w.rows.map { it.media } })
-        assertEquals(workouts.flatMap { w -> w.rows.map { it.id } }, data.workouts.flatMap { w -> w.rows.map { it.id } })
+        assertEquals(workouts.map { it.rows }, data.workouts.map { it.rows })
         assertEquals(log.map { it.id }, data.log.map { it.id })
         assertEquals(log[0].notes, data.log[0].notes)
         assertEquals(settings, data.settings)
@@ -399,6 +400,31 @@ class BackupTest {
         assertEquals(60, oldData.log[0].elapsedSec)
         assertFalse(oldData.settings.speechEnabled)
         assertTrue(oldData.details.isEmpty())
+    }
+
+    @Test
+    fun `triggers in a backup from before rests were rows become rests`() {
+        val old = """
+            {
+              "app": "Exertrack", "schemaVersion": 1, "orderVersion": 1, "exportedAt": 99,
+              "workouts": [{"id": "w9", "name": "Old", "rounds": 1, "rows": [
+                {"id": "a", "name": "Burpees", "durationSec": 30, "triggerSec": 20, "notes": "Low"},
+                {"id": "b", "name": "Rows", "durationSec": 30, "triggerSec": 1, "notes": ""},
+                {"id": "c", "name": "Squats", "durationSec": null, "triggerSec": null, "notes": ""},
+                {"id": "d", "name": "Dips", "durationSec": 30, "triggerSec": null, "notes": ""}
+              ]}],
+              "log": []
+            }
+        """.trimIndent()
+        val rows = Backup.parse(old).workouts.single().rows
+        assertEquals(listOf("Burpees", "Rest", "Rows", "Squats", "Rest", "Dips"), rows.map { it.name })
+        assertEquals(listOf(30, 20, 30, null, null, 30), rows.map { it.durationSec })
+        assertEquals(listOf("a", "b", "c", "d"), rows.filter { !it.isRest }.map { it.id })
+        assertEquals("Low", rows[0].notes)
+
+        // What is written from it reads back as it is, without converting anything again.
+        val again = Backup.parse(Backup.toJson(Backup.parse(old).workouts.map { it.copy(rows = rows) }, emptyList(), settings, exportedAt))
+        assertEquals(rows, again.workouts.single().rows)
     }
 
     @Test
