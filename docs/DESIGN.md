@@ -328,7 +328,8 @@ first launch and again whenever a session starts while it is still missing.
   by workout; tap for a full-screen detail: summary (times, elapsed, paused, active, exercises, rounds,
   status), session notes (edit), Exercise notes (edit), Timeline (since start, segment, exercise,
   actual of planned, ended by, paused; open segments of a running session show "running"), Delete.
-  Entries without details say so. Menu: Export / Share sessions CSV, details CSV, XLSX.
+  Entries without details say so. Menu: Export and Share, each with session summaries (the sessions
+  CSV), step-by-step details (the details CSV) or both in one Excel file (the XLSX).
 - **Settings**: speech, duck other audio, vibration mode, warning ticks, keep screen on, mute;
   Test buttons for each sound and for speech; Backup export / share / restore; version.
 

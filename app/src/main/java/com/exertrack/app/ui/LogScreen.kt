@@ -178,27 +178,27 @@ fun LogScreen(onBack: () -> Unit): Unit {
                             containerColor = ExColors.surfaceHigh,
                         ) {
                             val hasEntries = filtered.isNotEmpty()
-                            MenuEntry("Export sessions CSV", hasEntries) {
+                            MenuEntry("Export session summaries (CSV)", hasEntries) {
                                 menuOpen = false
                                 exportSessionsCsv.launch(LogExport.SESSIONS_CSV.fileName(System.currentTimeMillis()))
                             }
-                            MenuEntry("Export details CSV", hasEntries) {
+                            MenuEntry("Export step-by-step details (CSV)", hasEntries) {
                                 menuOpen = false
                                 exportDetailsCsv.launch(LogExport.DETAILS_CSV.fileName(System.currentTimeMillis()))
                             }
-                            MenuEntry("Export XLSX", hasEntries) {
+                            MenuEntry("Export both in one Excel file", hasEntries) {
                                 menuOpen = false
                                 exportXlsx.launch(LogExport.XLSX.fileName(System.currentTimeMillis()))
                             }
-                            MenuEntry("Share sessions CSV", hasEntries) {
+                            MenuEntry("Share session summaries (CSV)", hasEntries) {
                                 menuOpen = false
                                 share(LogExport.SESSIONS_CSV)
                             }
-                            MenuEntry("Share details CSV", hasEntries) {
+                            MenuEntry("Share step-by-step details (CSV)", hasEntries) {
                                 menuOpen = false
                                 share(LogExport.DETAILS_CSV)
                             }
-                            MenuEntry("Share XLSX", hasEntries) {
+                            MenuEntry("Share both in one Excel file", hasEntries) {
                                 menuOpen = false
                                 share(LogExport.XLSX)
                             }
